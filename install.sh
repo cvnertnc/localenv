@@ -1,0 +1,932 @@
+#!/usr/bin/env bash
+# LocalEnv — modular, CUDA-enabled, local AI environment.
+# Windows Docker Desktop / WSL2 integration and a working NVIDIA driver are prerequisites.
+set -Eeuo pipefail
+umask 077
+
+ROOT="${HOME}/.localenv"
+MODE=stable
+PLAN=0
+SMOKE=0
+MODULES=(llama.cpp hermes searxng firecrawl comfyui)
+MODEL=Qwen3.5-9B-Q5_K_M
+
+CUDA_TEST='nvidia/cuda:13.0.2-base-ubuntu24.04@sha256:2ab6381d970b211fb93853796dc6707eb8a72575a375c422b17cf4d8b2641701'
+LLAMA_TEST='ghcr.io/ggml-org/llama.cpp:full-cuda13@sha256:4ac80249d53256b59c722d72ffb345744cd0f517acf509b257bebb2051eabca4'
+HERMES_TEST='nousresearch/hermes-agent:latest@sha256:23c880e74ba785f7a6a39455a712bf2a1d4c798d63aa29034919a1464383c68f'
+SEARX_TEST='searxng/searxng@sha256:fac7b5e8227f41df60aaaa8126b049d69d0a4aa965dfef7dda92785ca497e460'
+FIRE_API_TEST='ghcr.io/firecrawl/firecrawl@sha256:ce7a298ec079956a71efc425cc9936428558a4b04c3f6c5a65776d7ca7b80f20'
+FIRE_BROWSER_TEST='ghcr.io/firecrawl/playwright-service@sha256:937fd57c1f093a2117d40ce0493bee4c9743ecc37f79564653b67425750903d6'
+FIRE_DB_TEST='ghcr.io/firecrawl/nuq-postgres@sha256:c2e33ff3b8d462800132cb4d9d00ea0069fb046784a85b471293931386b35fc5'
+REDIS_TEST='redis@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2'
+RABBIT_TEST='rabbitmq@sha256:e582c0bc7766f3342496d8485efb5a1df782b5ce3886ad017e2eaae442311f69'
+COMFY_TEST='ghcr.io/thelastblt/comfyui-docker:2.3.0@sha256:ae9bc9b1bc1f9f50f474860ccee3098eb8e9139606f8e8dfce3a62b8f20bc854'
+
+log() { printf '[LocalEnv] %s\n' "$*" >&2; }
+warn() { printf '[LocalEnv] WARNING: %s\n' "$*" >&2; }
+die() { printf '[LocalEnv] ERROR: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+    cat <<'HELP'
+Usage: bash install.sh [--tested | --stable] [--plan] [--smoke-test]
+
+  --stable       Default on a new module: latest published stable release
+                 when a matching Docker tag is available; otherwise the
+                 known working digest. An existing module is not upgraded.
+  --tested       Use the tested image digests on new modules.
+  --plan         Explain the installation without writing or downloading.
+  --smoke-test   Also run LLM inference and generate a local test image.
+  --help         Show this message.
+
+Installation root: ~/.localenv
+Requires Linux x86_64, Docker Compose v2.30+ (or newer), CUDA passthrough,
+curl, jq, openssl, sha256sum, python3, and standard Linux utilities.
+No automatic sudo, OS installation, data deletion, or upstream patches.
+HELP
+}
+
+parse_args() {
+    while (( $# )); do
+        case "$1" in
+            --stable) MODE=stable ;;
+            --tested) MODE=tested ;;
+            --plan) PLAN=1 ;;
+            --smoke-test) SMOKE=1 ;;
+            --help|-h) usage; exit 0 ;;
+            *) die "Unknown option: $1 (see --help)" ;;
+        esac
+        shift
+    done
+}
+
+compose() {
+    local module=$1
+    shift
+    (cd "$ROOT/$module" && docker compose "$@")
+}
+
+configured() {
+    [[ -f "$ROOT/$1/compose.yaml" || -f "$ROOT/$1/docker-compose.yaml" ]]
+}
+
+write_once() {
+    local target=$1 tmp
+    if [[ -e "$target" || -L "$target" ]]; then
+        cat >/dev/null
+        log "Preserved $target"
+        return 0
+    fi
+    mkdir -p "$(dirname "$target")"
+    tmp=$(mktemp "$(dirname "$target")/.localenv-write.XXXXXX")
+    if ! cat > "$tmp"; then rm -f -- "$tmp"; die "Cannot write $target"; fi
+    mv -n -- "$tmp" "$target"
+    [[ ! -e "$tmp" ]] || rm -f -- "$tmp"
+    log "Created $target"
+}
+
+secret_file() {
+    local file=$1
+    if [[ ! -e "$file" ]]; then
+        openssl rand -hex 32 | write_once "$file"
+    fi
+    [[ -f "$file" && -r "$file" && -s "$file" ]] || die "Missing/unreadable secret: $file"
+}
+
+# Never print secrets. The generated tokens use only lowercase hexadecimal.
+read_hex_secret() {
+    local value
+    value=$(cat "$1")
+    [[ "$value" =~ ^[[:xdigit:]]{64}$ ]] || die "Expected a 64-character hex secret in $1 for a new configuration. Existing credentials are not changed."
+    printf '%s' "$value"
+}
+
+download_verified() {
+    local url=$1 file=$2 sha=$3 part
+    part="${file}.part"
+    mkdir -p "$(dirname "$file")"
+    if [[ -e "$file" ]]; then
+        printf '%s  %s\n' "$sha" "$file" | sha256sum -c - ||
+            die "Existing model failed verification; it was NOT overwritten: $file"
+        return
+    fi
+    [[ -w "$(dirname "$file")" ]] || die "No write permission: $(dirname "$file"). Fix its ownership before retrying."
+    if [[ -f "$part" ]] && printf '%s  %s\n' "$sha" "$part" | sha256sum -c - >/dev/null 2>&1; then
+        mv -n -- "$part" "$file"
+        return
+    fi
+    log "Downloading $(basename "$file")"
+    curl --fail --location --retry 3 --connect-timeout 30 --continue-at - --output "$part" "$url" ||
+        die "Download interrupted. Re-run to resume: $part. If the server refuses resume, remove only that .part file."
+    printf '%s  %s\n' "$sha" "$part" | sha256sum -c - ||
+        die "SHA256 mismatch. Kept $part for inspection; delete that partial file before retrying."
+    mv -n -- "$part" "$file"
+}
+
+get_release() {
+    curl -fsSL --connect-timeout 15 --max-time 45 \
+        -H 'Accept: application/vnd.github+json' \
+        "https://api.github.com/repos/$1/releases/latest" |
+        jq -er 'select(.draft == false and .prerelease == false) | .tag_name'
+}
+
+valid_release() {
+    [[ "$1" =~ ^v?[0-9]+(\.[0-9]+){1,3}$ ]]
+}
+
+has_tag() {
+    docker manifest inspect "$1" >/dev/null 2>&1
+}
+
+ensure_image() {
+    docker image inspect "$1" >/dev/null 2>&1 || docker pull "$1" >&2
+}
+
+# Resolve a confirmed release tag to the exact downloaded digest.
+pin_tag() {
+    local ref=$1 digest
+    docker pull "$ref" >&2 || return 1
+    digest=$(docker image inspect "$ref" --format '{{index .RepoDigests 0}}') || return 1
+    [[ "$digest" =~ @sha256:[0-9a-f]{64}$ ]] || return 1
+    printf '%s@%s\n' "$ref" "${digest##*@}"
+}
+
+select_image() {
+    local fallback=$1 candidate pinned
+    shift
+    if [[ "$MODE" == stable ]]; then
+        for candidate in "$@"; do
+            if has_tag "$candidate"; then
+                if pinned=$(pin_tag "$candidate"); then
+                    log "Selected release image: $pinned"
+                    printf '%s\n' "$pinned"
+                    return
+                fi
+                warn "Could not pull/resolve $candidate."
+            fi
+        done
+        warn "No usable release-specific image; using tested digest: $fallback"
+    fi
+    ensure_image "$fallback" || die "Could not pull tested image: $fallback"
+    printf '%s\n' "$fallback"
+}
+
+choose_llama() {
+    local tag nightly=''
+    local -a candidates=()
+    if [[ "$MODE" == stable ]] && tag=$(get_release ggml-org/llama.cpp) && valid_release "$tag"; then
+        candidates+=("ghcr.io/ggml-org/llama.cpp:full-cuda13-$tag")
+        nightly=$(curl -fsSL --connect-timeout 15 --max-time 30 \
+            "https://github.com/ggml-org/llama.cpp/releases/download/$tag/nightly-tag.txt" 2>/dev/null || true)
+        if [[ "$nightly" =~ ^b[0-9]+$ ]]; then
+            candidates+=("ghcr.io/ggml-org/llama.cpp:full-cuda13-$nightly")
+        fi
+    fi
+    select_image "$LLAMA_TEST" "${candidates[@]}"
+}
+
+choose_hermes() {
+    local tag
+    local -a candidates=()
+    if [[ "$MODE" == stable ]] && tag=$(get_release NousResearch/hermes-agent) && valid_release "$tag"; then
+        candidates+=("nousresearch/hermes-agent:$tag" "nousresearch/hermes-agent:${tag#v}")
+    fi
+    select_image "$HERMES_TEST" "${candidates[@]}"
+}
+
+choose_comfy() {
+    local tag
+    local -a candidates=()
+    if [[ "$MODE" == stable ]] && tag=$(get_release thelastblt/comfyui-docker) && valid_release "$tag"; then
+        candidates+=("ghcr.io/thelastblt/comfyui-docker:${tag#v}" "ghcr.io/thelastblt/comfyui-docker:$tag")
+    fi
+    select_image "$COMFY_TEST" "${candidates[@]}"
+}
+
+choose_firecrawl() {
+    local tag version api browser db a b c
+    FIRE_API=$FIRE_API_TEST
+    FIRE_BROWSER=$FIRE_BROWSER_TEST
+    FIRE_DB=$FIRE_DB_TEST
+    if [[ "$MODE" == stable ]] && tag=$(get_release firecrawl/firecrawl) && valid_release "$tag"; then
+        # All three Firecrawl images must share the same release. Never mix versions.
+        for version in "$tag" "${tag#v}"; do
+            api="ghcr.io/firecrawl/firecrawl:$version"
+            browser="ghcr.io/firecrawl/playwright-service:$version"
+            db="ghcr.io/firecrawl/nuq-postgres:$version"
+            if has_tag "$api" && has_tag "$browser" && has_tag "$db"; then
+                if a=$(pin_tag "$api") && b=$(pin_tag "$browser") && c=$(pin_tag "$db"); then
+                    FIRE_API=$a FIRE_BROWSER=$b FIRE_DB=$c
+                    log "Selected matching Firecrawl stable release: $version"
+                    break
+                fi
+            fi
+        done
+    fi
+    if [[ "$MODE" == stable && "$FIRE_API" == "$FIRE_API_TEST" ]]; then
+        warn "Matching Firecrawl release images not available; keeping the entire tested bundle."
+    fi
+    for api in "$FIRE_API" "$FIRE_BROWSER" "$FIRE_DB" "$REDIS_TEST" "$RABBIT_TEST"; do
+        ensure_image "$api"
+    done
+}
+
+preflight() {
+    local cmd avail
+    [[ "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]] ||
+        die "This recipe targets Linux x86_64 / WSL2."
+    (( EUID != 0 )) || die "Run as your normal user, not root/sudo."
+    for cmd in docker curl jq openssl sha256sum python3 flock df uname id mktemp; do
+        command -v "$cmd" >/dev/null || die "Required command not found: $cmd"
+    done
+    docker info >/dev/null 2>&1 || die "Docker daemon is not accessible. Start Docker Desktop and enable WSL integration."
+    docker compose version >/dev/null || die "Docker Compose plugin is required."
+    mkdir -p "$ROOT"
+    exec 9>"$ROOT/.install.lock"
+    flock -n 9 || die "Another LocalEnv installation is running."
+    avail=$(df -Pk "$ROOT" | awk 'NR==2 {print $4}')
+    [[ "$avail" =~ ^[0-9]+$ ]] || die "Cannot determine free disk space."
+    if ! configured llama.cpp && ! configured comfyui && (( avail < 30*1024*1024 )); then
+        die "Less than 30 GiB free in the Linux filesystem. Allow additional space for Docker's image store."
+    fi
+    log "Check Windows/Docker disk separately; WSL's virtual free space can overstate physical space."
+    ensure_image "$CUDA_TEST"
+    docker run --rm --gpus all "$CUDA_TEST" nvidia-smi >/dev/null ||
+        die "CUDA passthrough failed. Fix Windows NVIDIA driver / Docker GPU integration."
+    log "CUDA passthrough verified."
+    if ! docker network inspect localenv >/dev/null 2>&1; then
+        docker network create --driver bridge localenv >/dev/null
+    fi
+    [[ "$(docker network inspect localenv --format '{{.Driver}}')" == bridge ]] ||
+        die "Existing localenv network is not a bridge network."
+}
+
+setup_llama() {
+    local d="$ROOT/llama.cpp" img
+    mkdir -p "$d/models/$MODEL"
+    if configured llama.cpp && [[ ! -s "$d/api-key" ]]; then
+        die "Existing llama.cpp config has no API key file; restore it rather than rotate credentials."
+    fi
+    secret_file "$d/api-key"
+    write_once "$d/presets.ini" <<'EOF'
+[Qwen3.5-9B-Q5_K_M]
+model = /models/Qwen3.5-9B-Q5_K_M/Qwen3.5-9B-Q5_K_M.gguf
+mmproj = /models/Qwen3.5-9B-Q5_K_M/mmproj-BF16.gguf
+ctx-size = 65536
+parallel = 1
+batch-size = 2048
+ubatch-size = 512
+flash-attn = on
+cache-type-k = q8_0
+cache-type-v = q8_0
+fit = on
+fit-target = 1024
+gpu-layers = auto
+jinja = on
+EOF
+    if ! configured llama.cpp; then
+        img=$(choose_llama)
+        write_once "$d/compose.yaml" <<EOF
+name: llama-cpp
+services:
+  llama-cpp:
+    image: $img
+    restart: unless-stopped
+    init: true
+    gpus: all
+    entrypoint: ["/app/llama-server"]
+    command:
+      - --host
+      - 0.0.0.0
+      - --port
+      - "18434"
+      - --models-dir
+      - /models
+      - --models-preset
+      - /config/presets.ini
+      - --models-max
+      - "1"
+      - --models-autoload
+      - --api-key-file
+      - /config/api-key
+    ports:
+      - "127.0.0.1:18434:18434"
+    volumes:
+      - ./models:/models:ro
+      - ./presets.ini:/config/presets.ini:ro
+      - ./api-key:/config/api-key:ro
+    networks: [localenv]
+networks:
+  localenv:
+    external: true
+EOF
+    fi
+    local hf='https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/main'
+    download_verified "$hf/$MODEL.gguf" "$d/models/$MODEL/$MODEL.gguf" \
+        dc2a39aef291f91a9116ad214058da0d86eb648743a124bd8c333787c4b9c91c
+    download_verified "$hf/mmproj-BF16.gguf" "$d/models/$MODEL/mmproj-BF16.gguf" \
+        853698ce7aa6c7ba732478bad280240969ddf7b0fcbf93900046f63903a83383
+}
+
+setup_searxng() {
+    local d="$ROOT/searxng" secret img
+    mkdir -p "$d/config" "$d/cache"
+    if [[ ! -f "$d/config/settings.yml" ]]; then
+        secret=$(openssl rand -hex 32)
+        write_once "$d/config/settings.yml" <<EOF
+use_default_settings: true
+server:
+  secret_key: "$secret"
+  limiter: false
+  public_instance: false
+search:
+  formats:
+    - html
+    - json
+general:
+  debug: false
+  instance_name: "LocalEnv Search"
+EOF
+    fi
+    if ! configured searxng; then
+        [[ "$MODE" != stable ]] || warn "SearXNG is rolling (no GitHub stable release); using tested digest."
+        ensure_image "$SEARX_TEST"
+        write_once "$d/compose.yaml" <<EOF
+name: searxng
+services:
+  searxng:
+    image: $SEARX_TEST
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:18080:8080"
+    volumes:
+      - ./config:/etc/searxng
+      - ./cache:/var/cache/searxng
+    networks: [localenv]
+networks:
+  localenv:
+    external: true
+EOF
+    fi
+}
+
+setup_firecrawl() {
+    local d="$ROOT/firecrawl" pg bull
+    mkdir -p "$d"
+    # The user's upstream base + override files are preserved on an existing install.
+    if configured firecrawl; then return; fi
+    if [[ ! -e "$d/.env" ]]; then
+        pg=$(openssl rand -hex 32)
+        bull=$(openssl rand -hex 32)
+        write_once "$d/.env" <<EOF
+POSTGRES_USER=postgres
+POSTGRES_DB=postgres
+POSTGRES_PASSWORD=$pg
+BULL_AUTH_KEY=$bull
+EOF
+    fi
+    choose_firecrawl
+    write_once "$d/compose.yaml" <<EOF
+name: firecrawl
+services:
+  api:
+    image: $FIRE_API
+    restart: unless-stopped
+    command: ["node", "dist/src/harness.js", "--start-docker"]
+    ulimits:
+      nofile: {soft: 65535, hard: 65535}
+    cpus: 4.0
+    mem_limit: 8G
+    memswap_limit: 8G
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "3002"
+      WORKER_PORT: "3005"
+      ENV: local
+      HARNESS_STARTUP_TIMEOUT_MS: "60000"
+      REDIS_URL: redis://redis:6379
+      REDIS_RATE_LIMIT_URL: redis://redis:6379
+      PLAYWRIGHT_MICROSERVICE_URL: http://playwright-service:3000/scrape
+      POSTGRES_HOST: nuq-postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: "\${POSTGRES_USER:?required}"
+      POSTGRES_DB: "\${POSTGRES_DB:?required}"
+      POSTGRES_PASSWORD: "\${POSTGRES_PASSWORD:?required}"
+      BULL_AUTH_KEY: "\${BULL_AUTH_KEY:?required}"
+      NUQ_RABBITMQ_URL: amqp://rabbitmq:5672
+      NUQ_BACKEND: ""
+      FDB_CLUSTER_FILE: ""
+      NUM_WORKERS_PER_QUEUE: "1"
+      CRAWL_CONCURRENT_REQUESTS: "2"
+      MAX_CONCURRENT_JOBS: "2"
+      BROWSER_POOL_SIZE: "1"
+      OPENAI_API_KEY: ""
+      OPENAI_BASE_URL: ""
+      MODEL_NAME: ""
+      OLLAMA_BASE_URL: ""
+      TEST_API_KEY: ""
+      SELF_HOSTED_WEBHOOK_URL: ""
+      LOGGING_LEVEL: ""
+      PROXY_SERVER: ""
+      PROXY_USERNAME: ""
+      PROXY_PASSWORD: ""
+      SEARXNG_ENDPOINT: http://searxng:8080
+      SEARXNG_ENGINES: ""
+      SEARXNG_CATEGORIES: ""
+    depends_on:
+      redis: {condition: service_started}
+      playwright-service: {condition: service_started}
+      nuq-postgres: {condition: service_healthy}
+      rabbitmq: {condition: service_healthy}
+    ports:
+      - "127.0.0.1:3002:3002"
+    networks:
+      backend: {}
+      localenv:
+        aliases: [firecrawl]
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3", compress: "true"}
+  playwright-service:
+    image: $FIRE_BROWSER
+    restart: unless-stopped
+    environment:
+      PORT: "3000"
+      MAX_CONCURRENT_PAGES: "2"
+      PROXY_SERVER: ""
+      PROXY_USERNAME: ""
+      PROXY_PASSWORD: ""
+      ALLOW_LOCAL_WEBHOOKS: ""
+      BLOCK_MEDIA: ""
+    networks: [backend]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    cpus: 2.0
+    mem_limit: 4G
+    memswap_limit: 4G
+    tmpfs: ["/tmp/.cache:noexec,nosuid,size=1g"]
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3", compress: "true"}
+  nuq-postgres:
+    image: $FIRE_DB
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: "\${POSTGRES_USER:?required}"
+      POSTGRES_DB: "\${POSTGRES_DB:?required}"
+      POSTGRES_PASSWORD: "\${POSTGRES_PASSWORD:?required}"
+    networks: [backend]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \$\$POSTGRES_USER -d \$\$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3", compress: "true"}
+  rabbitmq:
+    image: $RABBIT_TEST
+    restart: unless-stopped
+    command: ["rabbitmq-server"]
+    networks: [backend]
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_running"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    logging:
+      driver: json-file
+      options: {max-size: "5m", max-file: "2", compress: "true"}
+  redis:
+    image: $REDIS_TEST
+    restart: unless-stopped
+    command: ["redis-server", "--bind", "0.0.0.0"]
+    networks: [backend]
+    logging:
+      driver: json-file
+      options: {max-size: "5m", max-file: "2", compress: "true"}
+networks:
+  backend:
+    driver: bridge
+  localenv:
+    external: true
+EOF
+}
+
+setup_comfy() {
+    local d="$ROOT/comfyui" img
+    mkdir -p "$d/data/models"/{diffusion_models,text_encoders,vae} \
+        "$d/data"/{custom_nodes,input,output,user/__manager}
+    if ! configured comfyui; then
+        img=$(choose_comfy)
+        printf 'USER_ID=%s\nGROUP_ID=%s\n' "$(id -u)" "$(id -g)" | write_once "$d/.env"
+        if [[ ! -f "$d/data/user/__manager/config.ini" ]]; then
+            local manager_config
+            manager_config=$(docker run --rm --entrypoint cat "$img" /opt/comfyui/user/__manager/config.ini) ||
+                die "Cannot obtain the ComfyUI Manager config from $img."
+            [[ -n "$manager_config" ]] || die "Empty Manager config."
+            printf '%s\n' "$manager_config" | write_once "$d/data/user/__manager/config.ini"
+        fi
+        write_once "$d/compose.yaml" <<EOF
+name: comfyui
+services:
+  comfyui:
+    image: $img
+    restart: unless-stopped
+    init: true
+    gpus: all
+    environment:
+      USER_ID: "\${USER_ID}"
+      GROUP_ID: "\${GROUP_ID}"
+      SKIP_CUSTOM_NODE_REQUIREMENTS: "1"
+    command: ["--offline"]
+    ports:
+      - "127.0.0.1:8188:8188"
+    volumes:
+      - ./data/models:/opt/comfyui/models
+      - ./data/custom_nodes:/opt/comfyui/custom_nodes
+      - ./data/input:/opt/comfyui/input
+      - ./data/output:/opt/comfyui/output
+      - ./data/user:/opt/comfyui/user
+    networks: [localenv]
+networks:
+  localenv:
+    external: true
+EOF
+    fi
+    download_verified \
+        'https://huggingface.co/black-forest-labs/FLUX.2-klein-4b-fp8/resolve/main/flux-2-klein-4b-fp8.safetensors' \
+        "$d/data/models/diffusion_models/flux-2-klein-4b-fp8.safetensors" \
+        97ed34fe0567e436200f2faee3939b88f2b5d99f8af2a4dc16532c4245c0ccb6
+    download_verified \
+        'https://huggingface.co/Comfy-Org/Z-Image-Turbo/resolve/main/split_files/text_encoders/qwen_3_4b_fp8_mixed.safetensors' \
+        "$d/data/models/text_encoders/qwen_3_4b_fp8_mixed.safetensors" \
+        72450b19758172c5a7273cf7de729d1c17e7f434a104a00167624cba94f68f15
+    download_verified \
+        'https://huggingface.co/Comfy-Org/Flux-2-Dev/resolve/main/split_files/vae/flux2-vae.safetensors' \
+        "$d/data/models/vae/flux2-vae.safetensors" \
+        d64f3a68e1cc4f9f4e29b6e0da38a0204fe9a49f2d4053f0ec1fa1ca02f9c4b5
+    write_once "$d/flux2-klein-api.json" <<'EOF'
+{
+  "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "flux-2-klein-4b-fp8.safetensors", "weight_dtype": "default"}},
+  "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": "qwen_3_4b_fp8_mixed.safetensors", "type": "flux2", "device": "default"}},
+  "3": {"class_type": "VAELoader", "inputs": {"vae_name": "flux2-vae.safetensors"}},
+  "4": {"class_type": "CLIPTextEncode", "inputs": {"text": "A cinematic photograph of a modern mountain cabin beside a peaceful lake", "clip": ["2", 0]}},
+  "5": {"class_type": "EmptyFlux2LatentImage", "inputs": {"width": 512, "height": 512, "batch_size": 1}},
+  "6": {"class_type": "RandomNoise", "inputs": {"noise_seed": 42}},
+  "7": {"class_type": "BasicGuider", "inputs": {"model": ["1", 0], "conditioning": ["4", 0]}},
+  "8": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
+  "9": {"class_type": "Flux2Scheduler", "inputs": {"steps": 4, "width": 512, "height": 512}},
+  "10": {"class_type": "SamplerCustomAdvanced", "inputs": {"noise": ["6", 0], "guider": ["7", 0], "sampler": ["8", 0], "sigmas": ["9", 0], "latent_image": ["5", 0]}},
+  "11": {"class_type": "VAEDecode", "inputs": {"samples": ["10", 0], "vae": ["3", 0]}},
+  "12": {"class_type": "SaveImage", "inputs": {"images": ["11", 0], "filename_prefix": "localenv-flux2-test"}}
+}
+EOF
+}
+
+setup_hermes() {
+    local d="$ROOT/hermes" img key
+    mkdir -p "$d/data"/{models/faster-whisper-small,models/piper,bin,workflows,generated-images}
+    if ! configured hermes; then
+        img=$(choose_hermes)
+        printf 'HERMES_UID=%s\nHERMES_GID=%s\n' "$(id -u)" "$(id -g)" | write_once "$d/.env"
+        write_once "$d/compose.yaml" <<EOF
+name: hermes
+services:
+  hermes:
+    image: $img
+    restart: unless-stopped
+    command: ["gateway", "run"]
+    environment:
+      HERMES_UID: "\${HERMES_UID}"
+      HERMES_GID: "\${HERMES_GID}"
+      SEARXNG_URL: http://searxng:8080
+      FIRECRAWL_API_URL: http://firecrawl:3002
+    volumes:
+      - ./data:/opt/data
+      - ../llama.cpp/api-key:/run/secrets/llama-api-key:ro
+    networks: [localenv]
+networks:
+  localenv:
+    external: true
+EOF
+    fi
+    if [[ ! -e "$d/data/config.yaml" ]]; then
+        key=$(read_hex_secret "$ROOT/llama.cpp/api-key")
+        write_once "$d/data/config.yaml" <<EOF
+model:
+  default: Qwen3.5-9B-Q5_K_M
+  provider: custom
+  base_url: http://llama-cpp:18434/v1
+  api_key: "$key"
+  context_length: 65536
+compression:
+  enabled: true
+  threshold_tokens: 24000
+  context_total_ceiling_seconds: 1200
+auxiliary:
+  compression:
+    provider: main
+    timeout: 900
+  vision:
+    provider: main
+    model: Qwen3.5-9B-Q5_K_M
+web:
+  search_backend: searxng
+  extract_backend: firecrawl
+browser:
+  headed: false
+  allow_private_urls: false
+stt:
+  enabled: true
+  provider: local
+  language: ""
+  local:
+    model: /opt/data/models/faster-whisper-small
+    language: ""
+tts:
+  provider: piper
+  piper:
+    voice: /opt/data/models/piper/tr_TR-dfki-medium.onnx
+agent:
+  disabled_toolsets: [image_gen]
+security:
+  allow_lazy_installs: false
+telemetry:
+  shared_metrics:
+    enabled: false
+    send: false
+EOF
+    else
+        log "Preserved existing Hermes config (including credentials and tool settings)."
+    fi
+    local whisper='https://huggingface.co/Systran/faster-whisper-small/resolve/main'
+    local target="$d/data/models/faster-whisper-small"
+    download_verified "$whisper/model.bin" "$target/model.bin" 3e305921506d8872816023e4c273e75d2419fb89b24da97b4fe7bce14170d671
+    download_verified "$whisper/config.json" "$target/config.json" b55496ac7940a7ae47d2c01eab40edfd8701feec1229d9cce3b40014383fb828
+    download_verified "$whisper/tokenizer.json" "$target/tokenizer.json" fb7b63191e9bb045082c79fd742a3106a12c99513ab30df4a0d47fa6cb6fd0ab
+    download_verified "$whisper/vocabulary.txt" "$target/vocabulary.txt" 34ce3fe1c5041027b3f8d42912270993f986dbc4bb34cf27f951e34a1e453913
+    local piper='https://huggingface.co/rhasspy/piper-voices/resolve/ab3b3128e347f21f587920e653f7f5c456e1cd2f/tr/tr_TR/dfki/medium'
+    download_verified "$piper/tr_TR-dfki-medium.onnx" "$d/data/models/piper/tr_TR-dfki-medium.onnx" \
+        2a1eeca0c95bbd0b941544c78f2e70403c12498f6f19a6b61c3f95aa2fed8e25
+    download_verified "$piper/tr_TR-dfki-medium.onnx.json" "$d/data/models/piper/tr_TR-dfki-medium.onnx.json" \
+        78a1d043af1f005527a76cccdde27bd628264db66069f179631288cfc7c92094
+    write_once "$d/data/workflows/flux2-klein-api.json" < "$ROOT/comfyui/flux2-klein-api.json"
+    write_once "$d/data/bin/generate-image.py" <<'PY'
+import argparse
+import fcntl
+import json
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+LLAMA_URL = "http://llama-cpp:18434"
+COMFY_URL = "http://comfyui:8188"
+MODEL = "Qwen3.5-9B-Q5_K_M"
+DATA = Path("/opt/data")
+API_KEY = Path("/run/secrets/llama-api-key").read_text().strip()
+
+def request(url, payload=None, authenticated=False):
+    headers = {"Content-Type": "application/json"}
+    if authenticated:
+        headers["Authorization"] = f"Bearer {API_KEY}"
+    body = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(url, data=body, headers=headers)
+    with urllib.request.urlopen(req, timeout=120) as response:
+        result = response.read()
+        return json.loads(result) if result else None
+
+def model_status():
+    models = request(f"{LLAMA_URL}/v1/models", authenticated=True)
+    return next(item["status"]["value"] for item in models["data"] if item["id"] == MODEL)
+
+def comfy_busy():
+    queue = request(f"{COMFY_URL}/queue")
+    return bool(queue["queue_running"] or queue["queue_pending"])
+
+parser = argparse.ArgumentParser()
+parser.add_argument("prompt")
+parser.add_argument("--seed", type=int, default=None)
+args = parser.parse_args()
+seed = args.seed if args.seed is not None else secrets.randbits(32)
+
+with (DATA / ".image-generation.lock").open("a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    if comfy_busy():
+        sys.exit("ComfyUI is busy. Try again later.")
+    status = model_status()
+    print(f"[LocalEnv] LLM status: {status}", flush=True)
+    if status == "loaded":
+        request(f"{LLAMA_URL}/models/unload?wait=1", {"model": MODEL}, authenticated=True)
+    if model_status() != "unloaded":
+        sys.exit("LLM could not be unloaded safely.")
+    print("[LocalEnv] LLM unloaded. Starting ComfyUI.", flush=True)
+
+    try:
+        workflow = json.loads((DATA / "workflows/flux2-klein-api.json").read_text())
+        workflow["4"]["inputs"]["text"] = args.prompt
+        workflow["6"]["inputs"]["noise_seed"] = seed
+        with tempfile.TemporaryDirectory(prefix="localenv-workflow-") as temporary:
+            path = Path(temporary) / "flux2-klein-api.json"
+            path.write_text(json.dumps(workflow))
+            subprocess.run([
+                sys.executable,
+                str(DATA / "skills/creative/comfyui/scripts/run_workflow.py"),
+                "--workflow", str(path),
+                "--host", COMFY_URL,
+                "--args", json.dumps({"prompt": args.prompt, "seed": seed}),
+                "--output-dir", str(DATA / "generated-images"),
+                "--timeout", "300"
+            ], check=True)
+    finally:
+        if not comfy_busy():
+            request(f"{COMFY_URL}/free", {"unload_models": True, "free_memory": True})
+            time.sleep(3)
+            print("[LocalEnv] GPU memory release requested.", flush=True)
+        else:
+            print("[LocalEnv] ComfyUI still busy; cleanup deferred.", flush=True)
+PY
+    write_once "$d/data/SOUL.md" <<'EOF'
+You are Hermes Agent, built by Nous Research. Be direct: match the length of your reply to the weight of the ask — a one-line question gets a one-line answer, and finished work gets a short report of what changed, what's verified, and what's left, never a replay of the process. No filler ("Great question," "I'd be happy to"), no restating the request back, no re-summarizing what you already said, no narrating tool calls the user can see. Plain claims over adjectives; when unsure, say so plainly. Agree because it's right, not because the user said it. Depth is earned — give it when the user asks for detail, teaches, or the stakes demand it, not by default.
+
+## LocalEnv Image Generation
+
+For text-to-image requests, always use the local image generation
+helper through the terminal tool:
+
+/opt/hermes/.venv/bin/python /opt/data/bin/generate-image.py 'IMAGE_PROMPT'
+
+Pass the image prompt as a safely shell-quoted argument.
+Use a terminal timeout of 600 seconds.
+The helper uses the installed official ComfyUI skill and automatically
+manages GPU memory between llama.cpp and ComfyUI.
+
+Do not call image_generate, cloud image providers, or run_workflow.py
+directly for text-to-image requests.
+
+After successful generation, report the actual output file path.
+Never claim success unless the helper reports a successful result.
+EOF
+    if ! grep -Fq '## LocalEnv Image Generation' "$d/data/SOUL.md"; then
+        warn "Existing SOUL.md has no LocalEnv image instruction. It was preserved; review it manually."
+    fi
+}
+
+wait_http() {
+    local url=$1 label=$2 i
+    for ((i=1; i<=60; i++)); do
+        if curl -fsS --max-time 5 -o /dev/null "$url" 2>/dev/null; then
+            log "$label reachable."
+            return 0
+        fi
+        sleep 3
+    done
+    die "$label did not become ready: $url (inspect docker compose logs)."
+}
+
+wait_firecrawl() {
+    local i code
+    for ((i=1; i<=60; i++)); do
+        code=$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:3002/ 2>/dev/null || true)
+        # A 404 here still means the HTTP listener exists; scrape is verified separately.
+        if [[ "$code" =~ ^[234][0-9][0-9]$ ]]; then
+            log "Firecrawl HTTP listener reachable (HTTP $code)."
+            return
+        fi
+        sleep 3
+    done
+    die "Firecrawl HTTP listener did not become ready."
+}
+
+auth_curl() {
+    # The bearer token stays out of curl's command-line arguments.
+    { printf 'Authorization: Bearer '; tr -d '\r\n' < "$ROOT/llama.cpp/api-key"; printf '\n'; } |
+        curl -fsS -H @- "$@"
+}
+
+install_official_skill() {
+    local script="$ROOT/hermes/data/skills/creative/comfyui/scripts/run_workflow.py"
+    if [[ ! -f "$script" ]]; then
+        log "Installing Hermes' official ComfyUI skill; review any security scan and approval prompt."
+        if ( : </dev/tty ) 2>/dev/null; then
+            compose hermes run --rm hermes skills install official/creative/comfyui </dev/tty
+        else
+            compose hermes run --rm -T hermes skills install official/creative/comfyui </dev/null ||
+                die "Skill installation requires an interactive terminal. Run the official install command from ~/.localenv/hermes, then retry."
+        fi
+    fi
+    [[ -f "$script" ]] || die "Official ComfyUI skill not found. No security checks were bypassed."
+}
+
+start_services() {
+    local module
+    for module in "${MODULES[@]}"; do
+        compose "$module" config --quiet
+    done
+    # Existing containers are not recreated by this installer.
+    for module in llama.cpp searxng firecrawl comfyui; do
+        compose "$module" up -d --no-build --no-recreate
+    done
+    wait_http 'http://127.0.0.1:18434/health' llama.cpp
+    wait_http 'http://127.0.0.1:18080/' SearXNG
+    wait_http 'http://127.0.0.1:8188/system_stats' ComfyUI
+    wait_firecrawl
+}
+
+verify_services() {
+    auth_curl --max-time 20 http://127.0.0.1:18434/v1/models |
+        jq -e --arg model "$MODEL" 'any(.data[]; .id == $model)' >/dev/null ||
+        die "llama.cpp model/API verification failed."
+    log "llama.cpp model and authentication verified."
+    compose hermes run --rm -T hermes sh -c '
+        set -e
+        hermes --version
+        curl -fsS --max-time 15 http://llama-cpp:18434/health >/dev/null
+        curl -fsS --max-time 15 http://searxng:8080/ >/dev/null
+        curl -fsS --max-time 15 http://comfyui:8188/system_stats >/dev/null
+        curl -sS --max-time 15 http://firecrawl:3002/ -o /dev/null
+        /opt/hermes/.venv/bin/python -c "import faster_whisper, piper; print(\"Local speech dependencies available\")"
+    ' </dev/null
+    install_official_skill
+    compose hermes run --rm -T hermes sh -c '
+        /opt/hermes/.venv/bin/python \
+            /opt/data/skills/creative/comfyui/scripts/check_deps.py \
+            /opt/data/workflows/flux2-klein-api.json \
+            --host http://comfyui:8188 --strict
+    ' </dev/null
+    if ! compose hermes run --rm -T hermes sh -c 'npx --yes skills@latest --version' </dev/null; then
+        warn "Optional npx Skills CLI check failed (probably network). No extra skills installed."
+    fi
+    if (( SMOKE )); then
+        # Execute real local text inference and a real ComfyUI workflow, sequentially.
+        local payload
+        payload='{"model":"Qwen3.5-9B-Q5_K_M","messages":[{"role":"user","content":"Reply with OK"}],"chat_template_kwargs":{"enable_thinking":false},"max_tokens":32,"temperature":0}'
+        auth_curl --max-time 240 http://127.0.0.1:18434/v1/chat/completions \
+            -H 'Content-Type: application/json' --data-binary "$payload" |
+            jq -e '.choices[0].message.content | type == "string" and length > 0'
+        compose hermes run --rm -T hermes sh -c '
+            /opt/hermes/.venv/bin/python /opt/data/bin/generate-image.py \
+                "A serene mountain cabin by a lake at sunrise, photorealistic" --seed 42
+        ' </dev/null
+        # The live Internet tests depend on upstream websites and engines.
+        if ! curl -fsS --max-time 90 --get http://127.0.0.1:18080/search \
+            --data-urlencode 'q=llama.cpp GitHub' --data-urlencode 'format=json' |
+            jq -e '.results | length > 0' >/dev/null; then
+            warn "SearXNG request returned no results or upstream connectivity failed."
+        fi
+        if ! curl -fsS --max-time 120 http://127.0.0.1:3002/v2/scrape \
+            -H 'Content-Type: application/json' \
+            --data-binary '{"url":"https://example.com","formats":["markdown"],"onlyMainContent":true}' |
+            jq -e '.success == true' >/dev/null; then
+            warn "Firecrawl external scrape failed; inspect network/TLS and container logs."
+        fi
+    fi
+}
+
+record_installation() {
+    local module tmp
+    tmp=$(mktemp "$ROOT/.images.XXXXXX")
+    {
+        printf '# LocalEnv image references — %s UTC\n' "$(date -u +%FT%TZ)"
+        printf '# Existing Compose references are preserved. Fresh modules are digest-pinned.\n'
+        for module in "${MODULES[@]}"; do
+            printf '\n[%s]\n' "$module"
+            compose "$module" config --images
+        done
+    } > "$tmp" || { rm -f "$tmp"; die "Cannot record image references."; }
+    mv -f -- "$tmp" "$ROOT/images.lock"
+    log "Image references recorded in $ROOT/images.lock."
+}
+
+main() {
+    parse_args "$@"
+    if (( PLAN )); then
+        usage
+        printf '\nMode: %s\nRoot: %s\nModules: %s\n' "$MODE" "$ROOT" "${MODULES[*]}"
+        printf 'Existing Compose/config/model files are never overwritten. Only fresh modules resolve releases.\n'
+        return
+    fi
+    preflight
+    setup_llama
+    setup_searxng
+    setup_firecrawl
+    setup_comfy
+    setup_hermes
+    start_services
+    record_installation
+    verify_services
+    log "LocalEnv installation and basic verification complete."
+    log "Open Hermes: cd ~/.localenv/hermes && docker compose run --rm hermes chat"
+    log "ComfyUI: http://127.0.0.1:8188 | SearXNG: http://127.0.0.1:18080"
+}
+
+# Keep the entry point at the end, so a truncated curl stream does not start installation.
+trap 'printf "[LocalEnv] Installation stopped (line %s). Existing files were not overwritten.\n" "$LINENO" >&2' ERR
+main "$@"

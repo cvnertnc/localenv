@@ -1,0 +1,171 @@
+# LocalEnv
+
+[English](README.md) | **Türkçe**
+
+Docker Compose tabanlı, modüler yerel yapay zekâ ortamı. Hermes Agent, dil ve görsel analiz modellerini llama.cpp üzerinden, görsel üretimini ComfyUI üzerinden, konuşma tanımayı faster-whisper ve Türkçe seslendirmeyi Piper üzerinden gerçekleştirir. SearXNG ve Firecrawl yerel web araçlarını sağlar.
+
+## Gereksinimler
+
+- Windows 11 + WSL2 (Ubuntu, x86_64) veya uyumlu Linux x86_64.
+- Çalışan Docker Engine / Docker Desktop ve Docker Compose v2.30 veya daha yeni sürüm; NVIDIA GPU erişimi.
+- `curl`, `jq`, `openssl`, `python3` ve standart Linux komutları.
+- Referans donanım: RTX 5060 Laptop GPU (8 GB VRAM), Intel i7-13620H, 32 GB RAM. Referans ortamda WSL yaklaşık 23 GiB RAM görüyordu.
+- Modeller yaklaşık 17 GiB tutar. Docker imajları buna dahil değildir. Başlangıç için 60 GiB veya daha fazla gerçek boş disk alanı önerilir; Docker'ın disk alanını ayrıca kontrol edin.
+
+Docker Desktop, WSL ve NVIDIA sürücüsü önceden kurulmuş olmalıdır. Betik bunları işletim sistemine kurmaz veya değiştirmez. Eksik Linux yardımcı araçları varsa:
+
+```bash
+sudo apt install curl jq openssl python3 util-linux coreutils
+```
+
+## Kurulum
+
+Önce betiğin ne yapacağını görün:
+
+```bash
+bash install.sh --plan
+```
+
+Normal kullanıcı olarak çalıştırın; `sudo` kullanmayın.
+
+```bash
+bash install.sh
+```
+
+Test edilmiş imajları tercih etmek için:
+
+```bash
+bash install.sh --tested
+```
+
+Kurulum sonunda gerçek dil modeli isteği, görsel üretimi ve dış web bağlantısı denemelerini de yapmak için (aktif Hermes/ComfyUI görevleri yokken):
+
+```bash
+bash install.sh --tested --smoke-test
+```
+
+GitHub deposu yayımlandığında tek komutlu kullanım:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/cvnertnc/localenv/main/install.sh | bash
+```
+
+Depo adresi henüz yayımlanmış bir kaynak olarak doğrulanmadı. İlk çalıştırmada betiği indirip incelemek daha güvenlidir. Resmî ComfyUI skill kurulumu bir güvenlik taraması/onay isteyebilir; incelemeden onaylamayın. Betik güvenlik taramasını atlamaz.
+
+### Sürüm politikası
+
+| Bileşen | Yeni kurulumda varsayılan seçim |
+|---|---|
+| llama.cpp | GitHub latest stable release ile ilişkili `full-cuda13` Docker etiketi |
+| Hermes | GitHub latest stable release ile ilişkili Docker etiketi |
+| ComfyUI | thelastblt/comfyui-docker projesinin latest stable release etiketi |
+| Firecrawl | API, Playwright ve NUQ PostgreSQL için aynı stable release etiketi bulunursa birlikte |
+| SearXNG | Sabitlenmiş test edilmiş imaj (rolling dağıtım) |
+| Redis ve RabbitMQ | Firecrawl ile test edilmiş sabitlenmiş imajlar |
+
+Release'e karşılık gelen Docker etiketi yoksa veya çekilemiyorsa ilgili test edilmiş digest kullanılır ve uyarı yazdırılır. Firecrawl üçlü imaj grubu birlikte seçilir; farklı release imajları karıştırılmaz. Rolling `latest` etiketi tek başına çalıştırılmaz. ComfyUI sürümü, Docker paketinin yayın takvimine bağlıdır.
+
+Yeni Compose dosyalarındaki tüm imajlar SHA256 digest ile sabitlenir. `~/.localenv/images.lock` dosyası Compose imaj referanslarını kaydeder. `--tested` modu, bu projede 25 Aralık 2026 itibarıyla kullanılan imajları esas alır. Bu moddaki Hermes v1.0.7, ComfyUI Docker v2.3.0 (ComfyUI v0.49.0) ve diğer bileşenlerin digest'leri betikte yer alır.
+
+Yeniden çalıştırma var olan Compose/config dosyalarını, kişisel verileri ve modelleri değiştirmez; mevcut imaj referanslarını da yükseltmez. Var olan bir modülün yeni release'e yükseltilmesi ayrı, kontrollü bir işlem olmalıdır. SHA256 uyuşmazlığında modelin üzerine yazılmaz. Kesintiye uğrayan model indirmeleri `.part` dosyasıyla devam edebilir.
+
+## Mimari
+
+```text
+~/.localenv/
+├── llama.cpp/       # GPU, Qwen3.5-9B-Q5_K_M, BF16 mmproj
+├── hermes/          # Hermes config, hafıza, STT, TTS, skills
+├── searxng/         # Yerel arama sunucusu
+├── firecrawl/       # API, Playwright, PostgreSQL, Redis, RabbitMQ
+├── comfyui/         # GPU, FLUX.2 Klein 4B FP8
+└── images.lock     # Kurulu Compose imaj referansları
+```
+
+Her modülün ayrı Compose projesi vardır. Servisler ortak `localenv` bridge ağı üzerinden erişir. Firecrawl'ın veritabanı ve yardımcı servisleri ayrıca kendi `backend` ağında bulunur.
+
+| Servis | Docker ağı | Host erişimi |
+|---|---|---|
+| llama.cpp | `http://llama-cpp:18434/v1` | `http://127.0.0.1:18434` |
+| SearXNG | `http://searxng:8080` | `http://127.0.0.1:18080` |
+| Firecrawl | `http://firecrawl:3002` | `http://127.0.0.1:3002` |
+| ComfyUI | `http://comfyui:8188` | `http://127.0.0.1:8188` |
+| Hermes | CLI | Varsayılan olarak host portu yok |
+
+llama.cpp, SearXNG, Firecrawl ve ComfyUI arka planda başlar. Hermes Gateway otomatik olarak başlatılmaz. Hermes'i ihtiyaç oldukça CLI ile açın.
+
+## Hermes kullanımı
+
+```bash
+cd ~/.localenv/hermes
+docker compose run --rm hermes chat
+```
+
+Varsayılan yapılandırma:
+
+- Qwen3.5-9B-Q5_K_M, 65.536 bağlam; q8_0 KV cache, Flash Attention, otomatik GPU katman seçimi.
+- 24.000 token context compression eşiği, ana yerel model ile sıkıştırma, 900 saniye auxiliary timeout ve 1.200 saniye context toplam süre sınırı.
+- SearXNG web search, Firecrawl web extract, yerleşik headless Chromium.
+- BF16 vision projector ile yerel görsel analiz.
+- Multilingual faster-whisper small, otomatik dil tanıma; Piper `tr_TR-dfki-medium` Türkçe TTS. Ses klonlama bu sürümün kapsamında değildir.
+- Yerel FLUX.2 Klein 4B FP8, 512×512 test workflow'u, 4 adım.
+- Sadece yerleşik skills ve resmî ComfyUI skill. Vercel Skills CLI sürümü kontrol edilir; başka skill yüklenmez.
+- Paylaşılan ölçüm telemetrisi ve lazy install kapalıdır. Yeni yapılandırmada bulut görsel üretim toolset'i devre dışı bırakılır.
+
+Hermes'in kendi kaynak koduna yama uygulanmaz. Yerel görsel üretimi için `SOUL.md`, workflow ve küçük bir yardımcı Python betiği kullanılır. Yardımcı betik LLM'yi GPU belleğinden çıkarır, ComfyUI workflow'unu çalıştırır ve tamamlandıktan sonra görsel modellerini boşaltır. Bir sonraki LLM isteğinde model tekrar otomatik yüklenir. Bu koordinasyon yalnızca yardımcı betiği kullanan istekleri kapsar; aynı anda bağımsız ComfyUI ve LLM görevleri başlatmaktan kaçının.
+
+Örnek Hermes istemi:
+
+> Gün batımında deniz kenarında bulunan modern bir evin fotogerçekçi görselini oluştur. Dosya yolunu bana bildir.
+
+Görseller `~/.localenv/hermes/data/generated-images/` dizinine kaydedilir.
+
+## Kontrol
+
+```bash
+docker compose ls -a
+docker ps
+nvidia-smi
+curl -fsS http://127.0.0.1:18434/health
+curl -fsS http://127.0.0.1:8188/system_stats | jq '.system'
+```
+
+Hermes'te yeni bir oturum açarak metin, terminal, web_search, web_extract, browser_exec, vision_analyze, TTS ve yerel görsel üretimini ayrı ayrı deneyebilirsiniz. STT için gerçek bir ses dosyasıyla faster-whisper testi yapılması gerekir; normal kurulum yalnızca bağımlılık ve dosya kontrolleri yapar.
+
+Servis günlüğü:
+
+```bash
+cd ~/.localenv/comfyui
+docker compose logs --tail=100
+```
+
+ComfyUI ilk başlangıcında model dizinlerinin sahipliği root olarak oluşturulmuşsa ve indirme izin hatası veriyorsa, yalnızca bu dizinin sahibi düzeltilebilir:
+
+```bash
+sudo chown -R "$(id -u):$(id -g)" ~/.localenv/comfyui/data/models
+```
+
+TLS hatalarında sertifika doğrulamasını devre dışı bırakmayın; WSL ve Docker ağ/CA ayarlarını inceleyin.
+
+## Veri, güvenlik ve taşınabilirlik
+
+API anahtarı ve diğer gizli değerler yeni kurulumda rastgele oluşturulur; depoya eklenmez. Portlar host üzerinde loopback ile sınırlandırılır. Bu, aynı Docker ağına erişen konteynerlerin otomatik olarak birbirinden izole olduğu anlamına gelmez. Servisleri güvenilmeyen ağlara açmayın.
+
+Yerel çıkarım, ses ve görsel üretimi için ücretli bulut API'si yapılandırılmaz. İlk kurulum imaj ve model indirmek için internete ihtiyaç duyar; SearXNG ve Firecrawl da dış sitelere erişir. Bu sistem tamamen bağlantısız veya ağdan izole bir kurulum değildir.
+
+Yedeklenecek esas dizin `~/.localenv`'dir. Gizli anahtarlar içerebileceği için yedeği güvenli saklayın; GitHub'a yüklemeyin. Firecrawl servislerinin Docker tarafından oluşturulmuş anonim veri volume'ları varsa bunları ayrıca yedekleyin. Kurulum betiği bir veri yedeği değildir ve silinen geçmişi geri getiremez.
+
+## Doğrulama kapsamı
+
+Referans sistemde bileşenler ayrı ayrı kurulup çalıştırıldı. Bu betiğin oluşturduğu yeni Compose dosyaları, model hash listesi ve kurulum akışı statik ve sahte bağımlılık testleri ile kontrol edilmiştir; yeni bir Docker/WSL ortamında uçtan uca temiz kurulum henüz test edilmemiştir. Latest stable imajlar gelecekte uyumsuz değişiklikler içerebilir; `--tested` modu bu riski azaltır.
+
+## Upstream projeleri
+
+- [llama.cpp](https://github.com/ggml-org/llama.cpp)
+- [Hermes Agent](https://github.com/NousResearch/hermes-agent)
+- [SearXNG](https://github.com/searxng/searxng)
+- [Firecrawl](https://github.com/firecrawl/firecrawl)
+- [ComfyUI](https://github.com/Comfy-Org/ComfyUI) ve [ComfyUI Docker](https://github.com/thelastblt/comfyui-docker)
+- [faster-whisper](https://github.com/SYSTRAN/faster-whisper)
+- [Piper voices](https://huggingface.co/rhasspy/piper-voices)
+
+Her upstream projenin ve modelin kendi lisansı/geçerli kullanım koşulları geçerlidir.
