@@ -2,20 +2,20 @@
 
 **English** | [Türkçe](README.tr.md)
 
-A modular, Docker Compose-based local AI environment. Hermes Agent uses llama.cpp for language and vision models, ComfyUI for image generation, faster-whisper for speech recognition, and Piper for Turkish text-to-speech. SearXNG and Firecrawl provide self-hosted web tools.
+A modular, Docker Compose-based local AI environment. Hermes Agent uses llama.cpp for language and vision models, ComfyUI for image generation and raster-to-SVG conversion, faster-whisper for speech recognition, and Piper for Turkish text-to-speech. SearXNG and Firecrawl provide self-hosted web tools.
 
 ## Requirements
 
 - Windows 11 + WSL2 (Ubuntu, x86_64) or a compatible x86_64 Linux distribution.
 - A working Docker Engine / Docker Desktop and Docker Compose v2.30 or later, with NVIDIA GPU access.
-- `curl`, `jq`, `openssl`, `python3`, and standard Linux utilities.
+- `curl`, `jq`, `openssl`, `python3`, git (unless using `--no-svg`), and standard Linux utilities.
 - Reference hardware: RTX 5060 Laptop GPU (8 GB VRAM), Intel i7-13620H, 32 GB RAM. WSL had access to approximately 23 GiB of RAM in the reference environment.
-- Models require approximately 17 GiB of storage, excluding Docker images. At least 60 GiB of actual free disk space is recommended to get started; check Docker's available disk space separately.
+- Models require approximately 19 GiB of storage with Unlimited-SVG (17 GiB without it), excluding Docker images and build layers. At least 60 GiB of actual free disk space is recommended to get started; check Docker's available disk space separately.
 
 Docker Desktop, WSL, and the NVIDIA driver must already be installed. The script does not install or modify these system components. If any Linux utilities are missing:
 
 ```bash
-sudo apt install curl jq openssl python3 util-linux coreutils
+sudo apt install curl jq openssl python3 git util-linux coreutils
 ```
 
 ## Installation
@@ -38,19 +38,25 @@ To use the tested images:
 bash install.sh --tested
 ```
 
-To also test real language model inference, image generation, and external web connectivity after installation (when no Hermes or ComfyUI tasks are running):
+Unlimited-SVG is included by default on a fresh installation. To keep only raster image generation:
+
+```bash
+bash install.sh --tested --no-svg
+```
+
+To also test real language model inference, PNG generation, SVG conversion (if enabled), and external web connectivity after installation (when no Hermes or ComfyUI tasks are running):
 
 ```bash
 bash install.sh --tested --smoke-test
 ```
 
-Once the GitHub repository is published, install with a single command:
+For a publicly accessible repository, the installer can also be run with a single command:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/cvnertnc/localenv/main/install.sh | bash
 ```
 
-The repository URL has not yet been verified as a published source. On the first run, it is safer to download and inspect the script before executing it. Installing the official ComfyUI skill may require a security scan or confirmation; review the result before approving. The script does not bypass security scans.
+This command requires public access to the repository; for a private repository, use an authenticated Git clone and run the downloaded script. On the first run, it is safer to download and inspect the script before executing it. Installing the official ComfyUI skill may require a security scan or confirmation; review the result before approving. The script does not bypass security scans.
 
 ### Version policy
 
@@ -65,9 +71,11 @@ The repository URL has not yet been verified as a published source. On the first
 
 If a corresponding release Docker tag is unavailable or cannot be pulled, the script uses the relevant tested digest and prints a warning. The three Firecrawl images are selected as a group; images from different releases are not mixed. A rolling `latest` tag is never used on its own. The ComfyUI version follows the Docker package's release schedule.
 
-All images in newly generated Compose files are pinned by SHA256 digest. The `~/.localenv/images.lock` file records the Compose image references. The `--tested` mode uses the images employed in this project as of December 25, 2026. The script contains the digests for Hermes v1.0.7, ComfyUI Docker v2.3.0 (ComfyUI v0.49.0), and the other components.
+Registry images in newly generated Compose files are pinned by SHA256 digest. Unlimited-SVG uses a locally built ComfyUI image derived from the selected pinned base; the Dockerfile adds GCC, libc and matching Python development headers for Triton. The package versions come from the base distribution repositories, so the local build is not guaranteed to be byte-for-byte reproducible. The `~/.localenv/images.lock` file records the Compose image references. The `--tested` mode uses the images employed in this project as of December 25, 2026. Unlimited-SVG was tested with those images on December 26, 2026. The script contains the digests for Hermes v1.0.7, ComfyUI Docker v2.3.0 (ComfyUI v0.49.0), and the other components.
 
 Re-running the installer does not modify existing Compose or configuration files, personal data, or models; it does not upgrade existing image references either. Upgrading an existing module to a new release should be a separate, controlled operation. If a SHA256 checksum does not match, the existing model is not overwritten. Interrupted model downloads can resume from their `.part` files.
+
+The SVG custom node is pinned to Git commit `13ba5e52b2fc2dff2ac1ff94b66ae64bc04c4f7f`; the 2.18 GiB W4A8 checkpoint is pinned to model revision `7b6f662db9b2826f0ce59cd743895c3e79191628` and verified by SHA256. The local image ID, base digest, and SVG revisions are recorded in `images.lock` when SVG is enabled. The installer does not automatically migrate existing PNG-only ComfyUI installations. An existing compatible manual SVG installation is preserved. `--no-svg` never removes existing SVG files or switches the existing image.
 
 ## Architecture
 
@@ -77,7 +85,7 @@ Re-running the installer does not modify existing Compose or configuration files
 ├── hermes/          # Hermes config, memory, STT, TTS, skills
 ├── searxng/         # Local search server
 ├── firecrawl/       # API, Playwright, PostgreSQL, Redis, RabbitMQ
-├── comfyui/         # GPU, FLUX.2 Klein 4B FP8
+├── comfyui/         # GPU, FLUX.2 Klein 4B FP8 + Unlimited-SVG
 └── images.lock     # Installed Compose image references
 ```
 
@@ -107,7 +115,7 @@ Default configuration:
 - SearXNG web search, Firecrawl web extraction, and built-in headless Chromium.
 - Local image analysis using a BF16 vision projector.
 - Multilingual faster-whisper small with automatic language detection; Piper `tr_TR-dfki-medium` for Turkish text-to-speech. Voice cloning is outside the scope of this release.
-- Local FLUX.2 Klein 4B FP8, a 512×512 test workflow, and 4 sampling steps.
+- Local FLUX.2 Klein 4B FP8, a 512×512 test workflow, and 4 sampling steps. Unlimited-SVG hybrid W4A8 for raster-to-vector conversion on the same ComfyUI service.
 - Only built-in skills and the official ComfyUI skill. The Vercel Skills CLI version is checked; no additional skills are installed.
 - Shared metrics telemetry and lazy installation are disabled. Cloud image generation toolsets are disabled in newly generated configurations.
 
@@ -119,6 +127,23 @@ Example Hermes prompt:
 
 Images are saved in `~/.localenv/hermes/data/generated-images/`.
 
+### Raster-to-SVG conversion
+
+Place a PNG, JPEG or WebP file in the Hermes data directory (mounted as `/opt/data`). For example:
+
+> Convert the image named vision-test.png in the /opt/data directory into an editable SVG using our local infrastructure. Tell me the output path.
+
+SVG files are saved in `~/.localenv/hermes/data/generated-svg/`. Both helpers share the same GPU coordination lock. The SVG helper uploads the raster image to ComfyUI, runs the pinned workflow, validates the generated SVG and releases the model memory. It does not require another service.
+
+You can run the helper directly, too:
+
+```bash
+cd ~/.localenv/hermes
+docker compose run --rm hermes /opt/hermes/.venv/bin/python /opt/data/bin/generate-svg.py /opt/data/vision-test.png
+```
+
+The default conversion uses a 1024-pixel model input setting and a 4096-token generation limit. More complex images may take longer or require different settings. Only basic vectorization was tested; optional rendering and best-of-N scoring dependencies are not installed. Existing `SOUL.md` files are preserved; if the SVG instruction is missing, review and manually add the `## LocalEnv SVG Vectorization` section from `install.sh` before using natural-language SVG requests.
+
 ## Verification
 
 ```bash
@@ -129,7 +154,7 @@ curl -fsS http://127.0.0.1:18434/health
 curl -fsS http://127.0.0.1:8188/system_stats | jq '.system'
 ```
 
-Open a new Hermes session to test text responses, terminal commands, web_search, web_extract, browser_exec, vision_analyze, TTS, and local image generation separately. STT should be tested with faster-whisper using a real audio file; the standard installation only checks dependencies and files.
+Open a new Hermes session to test text responses, terminal commands, web_search, web_extract, browser_exec, vision_analyze, TTS, local image generation, and raster-to-SVG conversion separately. STT should be tested with faster-whisper using a real audio file; the standard installation only checks dependencies and files.
 
 Service logs:
 
@@ -156,7 +181,7 @@ The primary directory to back up is `~/.localenv`. It may contain secret keys, s
 
 ## Scope of verification
 
-The individual components were installed and tested on the reference system. The new Compose files, model checksum list, and installation flow generated by this script have been checked using static validation and mocked dependency tests. A clean, end-to-end installation in a fresh Docker/WSL environment has not yet been tested. Future stable releases may introduce incompatible changes; the `--tested` mode reduces this risk.
+The individual components, including basic SVG generation through Hermes and PNG generation after the ComfyUI image change, were installed and tested on the reference system. The new Compose files, model checksum list, and installation flow generated by this script have been checked using static validation and mocked dependency tests. A clean, end-to-end installation in a fresh Docker/WSL environment has not yet been tested. Future stable releases may introduce incompatible changes; the `--tested` mode reduces this risk.
 
 ## Upstream projects
 
@@ -165,6 +190,7 @@ The individual components were installed and tested on the reference system. The
 - [SearXNG](https://github.com/searxng/searxng)
 - [Firecrawl](https://github.com/firecrawl/firecrawl)
 - [ComfyUI](https://github.com/Comfy-Org/ComfyUI) and [ComfyUI Docker](https://github.com/thelastblt/comfyui-docker)
+- [Unlimited-SVG](https://github.com/baidu/Unlimited-SVG), [ComfyUI custom node](https://github.com/NidAll/ComfyUI-Unlimited-SVG) and [checkpoint](https://huggingface.co/NidAll/Unlimited-SVG-ComfyUI)
 - [faster-whisper](https://github.com/SYSTRAN/faster-whisper)
 - [Piper voices](https://huggingface.co/rhasspy/piper-voices)
 

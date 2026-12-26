@@ -2,20 +2,20 @@
 
 [English](README.md) | **Türkçe**
 
-Docker Compose tabanlı, modüler yerel yapay zekâ ortamı. Hermes Agent, dil ve görsel analiz modellerini llama.cpp üzerinden, görsel üretimini ComfyUI üzerinden, konuşma tanımayı faster-whisper ve Türkçe seslendirmeyi Piper üzerinden gerçekleştirir. SearXNG ve Firecrawl yerel web araçlarını sağlar.
+Docker Compose tabanlı, modüler yerel yapay zekâ ortamı. Hermes Agent, dil ve görsel analiz modellerini llama.cpp üzerinden, görsel üretimini ve raster görsellerin SVG dönüşümünü ComfyUI üzerinden, konuşma tanımayı faster-whisper ve Türkçe seslendirmeyi Piper üzerinden gerçekleştirir. SearXNG ve Firecrawl yerel web araçlarını sağlar.
 
 ## Gereksinimler
 
 - Windows 11 + WSL2 (Ubuntu, x86_64) veya uyumlu Linux x86_64.
 - Çalışan Docker Engine / Docker Desktop ve Docker Compose v2.30 veya daha yeni sürüm; NVIDIA GPU erişimi.
-- `curl`, `jq`, `openssl`, `python3` ve standart Linux komutları.
+- `curl`, `jq`, `openssl`, `python3` `git` (`--no-svg` kullanılmıyorsa) ve standart Linux komutları.
 - Referans donanım: RTX 5060 Laptop GPU (8 GB VRAM), Intel i7-13620H, 32 GB RAM. Referans ortamda WSL yaklaşık 23 GiB RAM görüyordu.
-- Modeller yaklaşık 17 GiB tutar. Docker imajları buna dahil değildir. Başlangıç için 60 GiB veya daha fazla gerçek boş disk alanı önerilir; Docker'ın disk alanını ayrıca kontrol edin.
+- Modeller Unlimited-SVG ile yaklaşık 19 GiB, onsuz yaklaşık 17 GiB tutar. Docker imajları ve derleme katmanları buna dahil değildir. Başlangıç için 60 GiB veya daha fazla gerçek boş disk alanı önerilir; Docker'ın disk alanını ayrıca kontrol edin.
 
 Docker Desktop, WSL ve NVIDIA sürücüsü önceden kurulmuş olmalıdır. Betik bunları işletim sistemine kurmaz veya değiştirmez. Eksik Linux yardımcı araçları varsa:
 
 ```bash
-sudo apt install curl jq openssl python3 util-linux coreutils
+sudo apt install curl jq openssl python3 git util-linux coreutils
 ```
 
 ## Kurulum
@@ -38,19 +38,25 @@ Test edilmiş imajları tercih etmek için:
 bash install.sh --tested
 ```
 
-Kurulum sonunda gerçek dil modeli isteği, görsel üretimi ve dış web bağlantısı denemelerini de yapmak için (aktif Hermes/ComfyUI görevleri yokken):
+Temiz kurulumda Unlimited-SVG varsayılan olarak dahildir. Yalnızca raster görsel üretimi için:
+
+```bash
+bash install.sh --tested --no-svg
+```
+
+Kurulum sonunda gerçek dil modeli isteği, PNG üretimi, SVG dönüşümü (etkinse) ve dış web bağlantısı denemelerini de yapmak için (aktif Hermes/ComfyUI görevleri yokken):
 
 ```bash
 bash install.sh --tested --smoke-test
 ```
 
-GitHub deposu yayımlandığında tek komutlu kullanım:
+Herkese açık bir GitHub deposu için tek komutlu kullanım:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/cvnertnc/localenv/main/install.sh | bash
 ```
 
-Depo adresi henüz yayımlanmış bir kaynak olarak doğrulanmadı. İlk çalıştırmada betiği indirip incelemek daha güvenlidir. Resmî ComfyUI skill kurulumu bir güvenlik taraması/onay isteyebilir; incelemeden onaylamayın. Betik güvenlik taramasını atlamaz.
+Bu komut deponun herkese açık olmasını gerektirir. Özel depolarda kimlik doğrulamalı Git clone ile indirilen betiği çalıştırın. İlk çalıştırmada betiği indirip incelemek daha güvenlidir. Resmî ComfyUI skill kurulumu bir güvenlik taraması/onay isteyebilir; incelemeden onaylamayın. Betik güvenlik taramasını atlamaz.
 
 ### Sürüm politikası
 
@@ -65,9 +71,11 @@ Depo adresi henüz yayımlanmış bir kaynak olarak doğrulanmadı. İlk çalı�
 
 Release'e karşılık gelen Docker etiketi yoksa veya çekilemiyorsa ilgili test edilmiş digest kullanılır ve uyarı yazdırılır. Firecrawl üçlü imaj grubu birlikte seçilir; farklı release imajları karıştırılmaz. Rolling `latest` etiketi tek başına çalıştırılmaz. ComfyUI sürümü, Docker paketinin yayın takvimine bağlıdır.
 
-Yeni Compose dosyalarındaki tüm imajlar SHA256 digest ile sabitlenir. `~/.localenv/images.lock` dosyası Compose imaj referanslarını kaydeder. `--tested` modu, bu projede 25 Aralık 2026 itibarıyla kullanılan imajları esas alır. Bu moddaki Hermes v1.0.7, ComfyUI Docker v2.3.0 (ComfyUI v0.49.0) ve diğer bileşenlerin digest'leri betikte yer alır.
+Yeni Compose dosyalarındaki registry imajları SHA256 digest ile sabitlenir. Unlimited-SVG, seçilen sabitlenmiş ComfyUI tabanından yerel olarak oluşturulan imajı kullanır; Dockerfile Triton için GCC, libc ve uyumlu Python geliştirme başlıklarını ekler. Paketler taban dağıtımın depolarından alındığından yerel imajın bayt düzeyinde aynı şekilde oluşması garanti edilmez. `~/.localenv/images.lock` dosyası Compose imaj referanslarını kaydeder. `--tested` modu, bu projede 25 Aralık 2026 itibarıyla kullanılan imajları esas alır. Unlimited-SVG bu imajlarla 26 Aralık 2026 tarihinde test edildi. Bu moddaki Hermes v1.0.7, ComfyUI Docker v2.3.0 (ComfyUI v0.49.0) ve diğer bileşenlerin digest'leri betikte yer alır.
 
 Yeniden çalıştırma var olan Compose/config dosyalarını, kişisel verileri ve modelleri değiştirmez; mevcut imaj referanslarını da yükseltmez. Var olan bir modülün yeni release'e yükseltilmesi ayrı, kontrollü bir işlem olmalıdır. SHA256 uyuşmazlığında modelin üzerine yazılmaz. Kesintiye uğrayan model indirmeleri `.part` dosyasıyla devam edebilir.
+
+SVG custom node'u `13ba5e52b2fc2dff2ac1ff94b66ae64bc04c4f7f` Git commit'ine; 2,18 GiB boyutundaki W4A8 model ise `7b6f662db9b2826f0ce59cd743895c3e79191628` revizyonuna sabitlenir ve SHA256 ile doğrulanır. SVG etkinse yerel imaj ID'si, taban digest'i ve SVG revizyonları `images.lock` dosyasına kaydedilir. Mevcut yalnızca PNG destekli ComfyUI kurulumları otomatik olarak SVG'ye geçirilmez. Uyumlu, önceden elle kurulmuş SVG ortamı korunur. `--no-svg` mevcut SVG dosyalarını silmez veya imajı değiştirmez.
 
 ## Mimari
 
@@ -77,7 +85,7 @@ Yeniden çalıştırma var olan Compose/config dosyalarını, kişisel verileri 
 ├── hermes/          # Hermes config, hafıza, STT, TTS, skills
 ├── searxng/         # Yerel arama sunucusu
 ├── firecrawl/       # API, Playwright, PostgreSQL, Redis, RabbitMQ
-├── comfyui/         # GPU, FLUX.2 Klein 4B FP8
+├── comfyui/         # GPU, FLUX.2 Klein 4B FP8 + Unlimited-SVG
 └── images.lock     # Kurulu Compose imaj referansları
 ```
 
@@ -107,7 +115,7 @@ Varsayılan yapılandırma:
 - SearXNG web search, Firecrawl web extract, yerleşik headless Chromium.
 - BF16 vision projector ile yerel görsel analiz.
 - Multilingual faster-whisper small, otomatik dil tanıma; Piper `tr_TR-dfki-medium` Türkçe TTS. Ses klonlama bu sürümün kapsamında değildir.
-- Yerel FLUX.2 Klein 4B FP8, 512×512 test workflow'u, 4 adım.
+- Yerel FLUX.2 Klein 4B FP8, 512×512 test workflow'u, 4 adım. Aynı ComfyUI servisinde raster-vektör dönüşümü için Unlimited-SVG hybrid W4A8.
 - Sadece yerleşik skills ve resmî ComfyUI skill. Vercel Skills CLI sürümü kontrol edilir; başka skill yüklenmez.
 - Paylaşılan ölçüm telemetrisi ve lazy install kapalıdır. Yeni yapılandırmada bulut görsel üretim toolset'i devre dışı bırakılır.
 
@@ -119,6 +127,23 @@ Hermes'in kendi kaynak koduna yama uygulanmaz. Yerel görsel üretimi için `SOU
 
 Görseller `~/.localenv/hermes/data/generated-images/` dizinine kaydedilir.
 
+### Raster görseli SVG'ye dönüştürme
+
+Bir PNG, JPEG veya WebP dosyasını Hermes veri dizinine (konteyner içinde `/opt/data`) yerleştirin. Örnek istem:
+
+> vision-test.png isimli görsel /opt/data dizininde bulunuyor. Bu görseli yerel altyapımızı kullanarak düzenlenebilir SVG dosyasına dönüştür ve dosya yolunu bana bildir.
+
+SVG dosyaları `~/.localenv/hermes/data/generated-svg/` dizinine kaydedilir. İki yardımcı betik aynı GPU koordinasyon kilidini kullanır. SVG betiği raster görseli ComfyUI'ye yükler, sabitlenmiş workflow'u çalıştırır, SVG'yi doğrular ve model belleğini boşaltır. Ek servis gerekmez.
+
+Yardımcı betiği doğrudan da çalıştırabilirsiniz:
+
+```bash
+cd ~/.localenv/hermes
+docker compose run --rm hermes /opt/hermes/.venv/bin/python /opt/data/bin/generate-svg.py /opt/data/vision-test.png
+```
+
+Varsayılan dönüşüm 1024 piksellik model giriş ayarını ve 4096 token üretim sınırını kullanır. Karmaşık görseller daha uzun sürebilir veya farklı ayarlar gerektirebilir. Yalnızca temel vektörleştirme test edildi; isteğe bağlı render ve best-of-N puanlama bağımlılıkları kurulmaz. Mevcut `SOUL.md` dosyaları korunur. SVG talimatı eksikse doğal dil ile kullanım öncesinde `install.sh` içindeki `## LocalEnv SVG Vectorization` bölümünü inceleyip elle ekleyin.
+
 ## Kontrol
 
 ```bash
@@ -129,7 +154,7 @@ curl -fsS http://127.0.0.1:18434/health
 curl -fsS http://127.0.0.1:8188/system_stats | jq '.system'
 ```
 
-Hermes'te yeni bir oturum açarak metin, terminal, web_search, web_extract, browser_exec, vision_analyze, TTS ve yerel görsel üretimini ayrı ayrı deneyebilirsiniz. STT için gerçek bir ses dosyasıyla faster-whisper testi yapılması gerekir; normal kurulum yalnızca bağımlılık ve dosya kontrolleri yapar.
+Hermes'te yeni bir oturum açarak metin, terminal, web_search, web_extract, browser_exec, vision_analyze, TTS yerel görsel üretimini ve raster-SVG dönüşümünü ayrı ayrı deneyebilirsiniz. STT için gerçek bir ses dosyasıyla faster-whisper testi yapılması gerekir; normal kurulum yalnızca bağımlılık ve dosya kontrolleri yapar.
 
 Servis günlüğü:
 
@@ -156,7 +181,7 @@ Yedeklenecek esas dizin `~/.localenv`'dir. Gizli anahtarlar içerebileceği içi
 
 ## Doğrulama kapsamı
 
-Referans sistemde bileşenler ayrı ayrı kurulup çalıştırıldı. Bu betiğin oluşturduğu yeni Compose dosyaları, model hash listesi ve kurulum akışı statik ve sahte bağımlılık testleri ile kontrol edilmiştir; yeni bir Docker/WSL ortamında uçtan uca temiz kurulum henüz test edilmemiştir. Latest stable imajlar gelecekte uyumsuz değişiklikler içerebilir; `--tested` modu bu riski azaltır.
+Referans sistemde bileşenler ayrı ayrı kurulup çalıştırıldı. Hermes üzerinden temel SVG dönüşümü ve ComfyUI imajı değiştirildikten sonra PNG üretimi de başarıyla test edildi. Bu betiğin oluşturduğu yeni Compose dosyaları, model hash listesi ve kurulum akışı statik ve sahte bağımlılık testleri ile kontrol edilmiştir; yeni bir Docker/WSL ortamında uçtan uca temiz kurulum henüz test edilmemiştir. Latest stable imajlar gelecekte uyumsuz değişiklikler içerebilir; `--tested` modu bu riski azaltır.
 
 ## Upstream projeleri
 
@@ -165,6 +190,7 @@ Referans sistemde bileşenler ayrı ayrı kurulup çalıştırıldı. Bu betiği
 - [SearXNG](https://github.com/searxng/searxng)
 - [Firecrawl](https://github.com/firecrawl/firecrawl)
 - [ComfyUI](https://github.com/Comfy-Org/ComfyUI) ve [ComfyUI Docker](https://github.com/thelastblt/comfyui-docker)
+- [Unlimited-SVG](https://github.com/baidu/Unlimited-SVG), [ComfyUI custom node](https://github.com/NidAll/ComfyUI-Unlimited-SVG) ve [model](https://huggingface.co/NidAll/Unlimited-SVG-ComfyUI)
 - [faster-whisper](https://github.com/SYSTRAN/faster-whisper)
 - [Piper voices](https://huggingface.co/rhasspy/piper-voices)
 

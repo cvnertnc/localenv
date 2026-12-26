@@ -8,6 +8,8 @@ ROOT="${HOME}/.localenv"
 MODE=stable
 PLAN=0
 SMOKE=0
+SVG=1
+SVG_ACTIVE=0
 MODULES=(llama.cpp hermes searxng firecrawl comfyui)
 MODEL=Qwen3.5-9B-Q5_K_M
 
@@ -21,6 +23,10 @@ FIRE_DB_TEST='ghcr.io/firecrawl/nuq-postgres@sha256:c2e33ff3b8d462800132cb4d9d00
 REDIS_TEST='redis@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2'
 RABBIT_TEST='rabbitmq@sha256:e582c0bc7766f3342496d8485efb5a1df782b5ce3886ad017e2eaae442311f69'
 COMFY_TEST='ghcr.io/thelastblt/comfyui-docker:2.3.0@sha256:ae9bc9b1bc1f9f50f474860ccee3098eb8e9139606f8e8dfce3a62b8f20bc854'
+SVG_NODE_REV=13ba5e52b2fc2dff2ac1ff94b66ae64bc04c4f7f
+SVG_MODEL_REV=7b6f662db9b2826f0ce59cd743895c3e79191628
+SVG_MODEL=unlimited-svg-hybrid-w4a8.safetensors
+SVG_SHA=d6aeacf48a624e4fa4c76b9a93e72356cfd419e6966bb12c4e9d1a4d28df95a9
 
 log() { printf '[LocalEnv] %s\n' "$*" >&2; }
 warn() { printf '[LocalEnv] WARNING: %s\n' "$*" >&2; }
@@ -28,19 +34,21 @@ die() { printf '[LocalEnv] ERROR: %s\n' "$*" >&2; exit 1; }
 
 usage() {
     cat <<'HELP'
-Usage: bash install.sh [--tested | --stable] [--plan] [--smoke-test]
+Usage: bash install.sh [--tested | --stable] [--no-svg] [--plan] [--smoke-test]
 
   --stable       Default on a new module: latest published stable release
                  when a matching Docker tag is available; otherwise the
                  known working digest. An existing module is not upgraded.
   --tested       Use the tested image digests on new modules.
   --plan         Explain the installation without writing or downloading.
-  --smoke-test   Also run LLM inference and generate a local test image.
+  --no-svg       Skip Unlimited-SVG on fresh installations; never removes it.
+  --smoke-test   Run LLM inference, PNG generation and SVG conversion (if enabled).
   --help         Show this message.
 
 Installation root: ~/.localenv
 Requires Linux x86_64, Docker Compose v2.30+ (or newer), CUDA passthrough,
-curl, jq, openssl, sha256sum, python3, and standard Linux utilities.
+curl, jq, openssl, sha256sum, python3, git (unless --no-svg),
+and standard Linux utilities.
 No automatic sudo, OS installation, data deletion, or upstream patches.
 HELP
 }
@@ -52,6 +60,7 @@ parse_args() {
             --tested) MODE=tested ;;
             --plan) PLAN=1 ;;
             --smoke-test) SMOKE=1 ;;
+            --no-svg) SVG=0 ;;
             --help|-h) usage; exit 0 ;;
             *) die "Unknown option: $1 (see --help)" ;;
         esac
@@ -238,6 +247,9 @@ preflight() {
     for cmd in docker curl jq openssl sha256sum python3 flock df uname id mktemp; do
         command -v "$cmd" >/dev/null || die "Required command not found: $cmd"
     done
+    if (( SVG )); then
+        command -v git >/dev/null || die "Git is required for Unlimited-SVG (or use --no-svg)."
+    fi
     docker info >/dev/null 2>&1 || die "Docker daemon is not accessible. Start Docker Desktop and enable WSL integration."
     docker compose version >/dev/null || die "Docker Compose plugin is required."
     mkdir -p "$ROOT"
@@ -521,6 +533,10 @@ setup_comfy() {
     mkdir -p "$d/data/models"/{diffusion_models,text_encoders,vae} \
         "$d/data"/{custom_nodes,input,output,user/__manager}
     if ! configured comfyui; then
+        if (( SVG )); then
+            # Preserve installation intent across an interrupted fresh install.
+            printf 'Unlimited-SVG\n' | write_once "$d/.localenv-svg-install"
+        fi
         img=$(choose_comfy)
         printf 'USER_ID=%s\nGROUP_ID=%s\n' "$(id -u)" "$(id -g)" | write_once "$d/.env"
         if [[ ! -f "$d/data/user/__manager/config.ini" ]]; then
@@ -585,6 +601,96 @@ EOF
   "12": {"class_type": "SaveImage", "inputs": {"images": ["11", 0], "filename_prefix": "localenv-flux2-test"}}
 }
 EOF
+}
+
+setup_svg() {
+    local d="$ROOT/comfyui" node base_file base effective digest image tmp head built=0
+    (( SVG )) || return 0
+    node="$d/data/custom_nodes/ComfyUI-Unlimited-SVG"
+    # Do not migrate existing PNG-only projects or overwrite their Compose files.
+    if [[ ! -f "$d/.localenv-svg-install" ]]; then
+        if [[ ! -d "$node" || ! -f "$d/Dockerfile.unlimited-svg" || ! -f "$d/compose.override.yaml" ]]; then
+            warn "Existing ComfyUI installation preserved; no automatic SVG migration. See README."
+            return 0
+        fi
+    fi
+    base_file="$d/compose.yaml"
+    [[ -f "$base_file" ]] || base_file="$d/docker-compose.yaml"
+    base=$(compose comfyui -f "$base_file" config --format json | jq -er '.services.comfyui.image')
+    [[ "$base" =~ @sha256:[0-9a-f]{64}$ ]] ||
+        die "Unlimited-SVG needs a digest-pinned ComfyUI base image."
+
+    if [[ ! -e "$node" ]]; then
+        tmp=$(mktemp -d "$d/.svg-node.XXXXXX")
+        if ! git clone --no-checkout https://github.com/NidAll/ComfyUI-Unlimited-SVG.git "$tmp" ||
+           ! git -C "$tmp" checkout --detach "$SVG_NODE_REV"; then
+            die "Unable to install the pinned SVG node. Incomplete clone retained in $tmp."
+        fi
+        mv -nT -- "$tmp" "$node"
+        [[ ! -e "$tmp" ]] || die "SVG custom node appeared during installation; preserved both copies."
+    fi
+    head=$(git -C "$node" rev-parse HEAD) || die "Existing SVG custom node is not a Git checkout: $node"
+    [[ "$head" == "$SVG_NODE_REV" && -f "$node/__init__.py" ]] ||
+        die "Existing SVG custom node revision differs or is incomplete; it was not replaced."
+
+    download_verified \
+        "https://huggingface.co/NidAll/Unlimited-SVG-ComfyUI/resolve/$SVG_MODEL_REV/$SVG_MODEL" \
+        "$d/data/models/unlimited_svg/$SVG_MODEL" "$SVG_SHA"
+
+    # Keep the user's existing tested Dockerfile if present. Fresh stable bases
+    # may have a different Python minor version, so derive the header package.
+    {
+        printf 'FROM %s\n\n' "$base"
+        cat <<'EOF'
+USER root
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        gcc libc6-dev \
+        "python$(/opt/venv/bin/python -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')-dev" \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV CC=/usr/bin/gcc
+EOF
+    } | write_once "$d/Dockerfile.unlimited-svg"
+    grep -Fxq "FROM $base" "$d/Dockerfile.unlimited-svg" ||
+        die "Existing SVG Dockerfile base differs from the Compose base; not modified."
+    digest=${base##*@sha256:}
+    image="localenv/comfyui:${digest:0:12}-unlimited-svg"
+    if [[ -e "$d/compose.override.yaml" ]]; then
+        effective=$(compose comfyui config --format json | jq -er '.services.comfyui.image')
+        [[ "$effective" == localenv/comfyui:*-unlimited-svg ]] ||
+            die "Existing ComfyUI override is not the LocalEnv SVG image; not modified."
+        image=$effective
+    fi
+    if ! docker image inspect "$image" >/dev/null 2>&1; then
+        log "Building $image from $base"
+        docker build --tag "$image" - < "$d/Dockerfile.unlimited-svg"
+        built=1
+    fi
+    if (( built )) || [[ ! -e "$d/compose.override.yaml" ]]; then
+        docker run --rm --gpus all --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp --entrypoint /opt/venv/bin/python "$image" \
+            -c 'import torch; from triton.runtime import driver; assert torch.cuda.is_available(); print("Triton device:", driver.active.get_current_device())' ||
+            die "SVG image failed the Triton driver test; no replacement of existing Compose configuration."
+    fi
+    write_once "$d/compose.override.yaml" <<EOF
+services:
+  comfyui:
+    image: $image
+    pull_policy: never
+EOF
+
+    write_once "$d/unlimited-svg-api.json" <<'EOF'
+{
+  "1": {"class_type": "UnlimitedSVGLoader", "inputs": {"model_name": "unlimited-svg-hybrid-w4a8.safetensors", "compute_dtype": "auto", "kv_cache_dtype": "int8", "moe_kernel": "auto_fused_triton", "device_strategy": "auto_vram"}},
+  "2": {"class_type": "LoadImage", "inputs": {"image": "unlimited-svg-test.png"}},
+  "3": {"class_type": "UnlimitedSVGGenerate", "inputs": {"model": ["1", 0], "image": ["2", 0], "task_preset": "technical_cad_chart (T=0.0)", "max_new_tokens": 4096, "temperature": 0, "top_p": 1, "top_k": 0, "seed": 42, "resolution": "1024", "speculative_decoding": "auto_svg_ngram_trie", "use_cuda_graph": true, "auto_crop_viewbox": true, "repair_incomplete_svg": true, "anti_loop_guard": true, "prompt": "<image> SVG:", "candidates": 1}},
+  "4": {"class_type": "SaveSVGNode", "inputs": {"svg": ["3", 0], "filename_prefix": "localenv-unlimited-svg-test"}},
+  "5": {"class_type": "PreviewAny", "inputs": {"source": ["3", 2]}}
+}
+EOF
+    SVG_ACTIVE=1
 }
 
 setup_hermes() {
@@ -753,7 +859,181 @@ with (DATA / ".image-generation.lock").open("a") as lock:
         else:
             print("[LocalEnv] ComfyUI still busy; cleanup deferred.", flush=True)
 PY
-    write_once "$d/data/SOUL.md" <<'EOF'
+    if (( SVG_ACTIVE )); then
+        mkdir -p "$d/data/generated-svg"
+        write_once "$d/data/workflows/unlimited-svg-api.json" < "$ROOT/comfyui/unlimited-svg-api.json"
+        write_once "$d/data/bin/generate-svg.py" <<'PY'
+import argparse
+import fcntl
+import json
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+import urllib.request
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+DATA = Path("/opt/data")
+LLAMA_URL = "http://llama-cpp:18434"
+COMFY_URL = "http://comfyui:8188"
+MODEL = "Qwen3.5-9B-Q5_K_M"
+
+API_KEY = Path("/run/secrets/llama-api-key").read_text().strip()
+
+def request(url, payload=None, authenticated=False):
+    headers = {"Content-Type": "application/json"}
+
+    if authenticated:
+        headers["Authorization"] = f"Bearer {API_KEY}"
+
+    body = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(url, data=body, headers=headers)
+
+    with urllib.request.urlopen(req, timeout=120) as response:
+        result = response.read()
+        return json.loads(result) if result else None
+
+def model_status():
+    models = request(f"{LLAMA_URL}/v1/models", authenticated=True)
+    return next(
+        item["status"]["value"]
+        for item in models["data"]
+        if item["id"] == MODEL
+    )
+
+def comfy_busy():
+    queue = request(f"{COMFY_URL}/queue")
+    return bool(queue["queue_running"] or queue["queue_pending"])
+
+def upload_image(path):
+    name = f"localenv-{uuid.uuid4().hex}{path.suffix.lower()}"
+
+    with path.open("rb") as source:
+        result = subprocess.check_output([
+            "curl", "-fsS", "--max-time", "120",
+            "-F", f"image=@-;filename={name}",
+            "-F", "type=input",
+            "-F", "subfolder=localenv-svg",
+            f"{COMFY_URL}/upload/image"
+        ], stdin=source)
+
+    info = json.loads(result)
+    return f"{info['subfolder']}/{info['name']}"
+
+parser = argparse.ArgumentParser()
+parser.add_argument("image", type=Path)
+parser.add_argument("--resolution", choices=["1024", "1536", "2048"],
+                    default="1024")
+parser.add_argument("--max-tokens", type=int, default=4096)
+args = parser.parse_args()
+
+if not args.image.is_file():
+    sys.exit("Input image not found.")
+
+if args.image.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
+    sys.exit("Supported input formats: PNG, JPG, JPEG, WEBP")
+
+if not 64 <= args.max_tokens <= 30000:
+    sys.exit("Invalid max token count.")
+
+with (DATA / ".image-generation.lock").open("a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+
+    if comfy_busy():
+        sys.exit("ComfyUI is busy. Try again later.")
+
+    status = model_status()
+    print(f"[LocalEnv] LLM status: {status}", flush=True)
+
+    if status == "loaded":
+        request(
+            f"{LLAMA_URL}/models/unload?wait=1",
+            {"model": MODEL},
+            authenticated=True
+        )
+
+    if model_status() != "unloaded":
+        sys.exit("LLM could not be unloaded safely.")
+
+    try:
+        image = upload_image(args.image)
+
+        workflow = json.loads(
+            (DATA / "workflows/unlimited-svg-api.json").read_text()
+        )
+
+        workflow["2"]["inputs"]["image"] = image
+        workflow["3"]["inputs"]["resolution"] = args.resolution
+        workflow["3"]["inputs"]["max_new_tokens"] = args.max_tokens
+        workflow["4"]["inputs"]["filename_prefix"] = "localenv-unlimited-svg"
+
+        with tempfile.TemporaryDirectory() as temp:
+            workflow_file = Path(temp) / "workflow.json"
+            workflow_file.write_text(json.dumps(workflow))
+
+            result = subprocess.check_output([
+                sys.executable,
+                str(DATA / "skills/creative/comfyui/scripts/run_workflow.py"),
+                "--workflow", str(workflow_file),
+                "--host", COMFY_URL,
+                "--args", "{}",
+                "--output-dir", str(DATA / "generated-svg"),
+                "--timeout", "600"
+            ], text=True)
+
+        result = json.loads(result)
+
+        if result.get("status") != "success":
+            sys.exit("SVG generation failed.")
+
+        history = request(
+            f"{COMFY_URL}/history/{result['prompt_id']}"
+        )[result["prompt_id"]]
+
+        stats = json.loads(history["outputs"]["5"]["text"][0])
+
+        if (
+            stats.get("stopped_reason") != "svg_close"
+            or stats.get("was_repaired")
+            or not stats.get("valid_xml")
+        ):
+            sys.exit(f"SVG generation incomplete: {stats}")
+
+        svg = next(
+            Path(item["file"])
+            for item in result["outputs"]
+            if item["file"].endswith(".svg")
+        )
+
+        if ET.parse(svg).getroot().tag.split("}")[-1] != "svg":
+            sys.exit("Invalid SVG document.")
+
+        print(json.dumps({
+            "status": "success",
+            "file": str(svg),
+            "stats": stats
+        }, indent=2))
+
+    finally:
+        try:
+            if not comfy_busy():
+                request(
+                    f"{COMFY_URL}/free",
+                    {"unload_models": True, "free_memory": True}
+                )
+                time.sleep(3)
+                print("[LocalEnv] GPU memory release requested.", flush=True)
+            else:
+                print("[LocalEnv] ComfyUI still busy; cleanup deferred.",
+                      flush=True)
+        except Exception as exc:
+            print(f"[LocalEnv] Cleanup warning: {exc}", flush=True)
+PY
+    fi
+    {
+        cat <<'EOF'
 You are Hermes Agent, built by Nous Research. Be direct: match the length of your reply to the weight of the ask — a one-line question gets a one-line answer, and finished work gets a short report of what changed, what's verified, and what's left, never a replay of the process. No filler ("Great question," "I'd be happy to"), no restating the request back, no re-summarizing what you already said, no narrating tool calls the user can see. Plain claims over adjectives; when unsure, say so plainly. Agree because it's right, not because the user said it. Depth is earned — give it when the user asks for detail, teaches, or the stakes demand it, not by default.
 
 ## LocalEnv Image Generation
@@ -774,14 +1054,54 @@ directly for text-to-image requests.
 After successful generation, report the actual output file path.
 Never claim success unless the helper reports a successful result.
 EOF
+        if (( SVG_ACTIVE )); then
+            cat <<'EOF'
+
+## LocalEnv SVG Vectorization
+
+For raster-to-SVG conversion requests, always use the local
+Unlimited-SVG helper through the terminal tool:
+
+/opt/hermes/.venv/bin/python /opt/data/bin/generate-svg.py 'IMAGE_PATH'
+
+Pass the input image path as a safely shell-quoted argument.
+Call the terminal tool exactly once with:
+- background: false
+- timeout: 300
+
+Do not set notify or pty.
+Run the helper in the foreground.
+Do not repeat the command or use sleep loops.
+Use its returned output to report the result.
+
+If the tool unexpectedly starts a background process,
+do not launch another copy. Report its session ID
+and stop.
+
+The helper uses the installed official ComfyUI skill and manages
+GPU memory between llama.cpp and ComfyUI.
+
+Do not use cloud providers or run_workflow.py directly for
+raster-to-SVG conversion requests.
+
+Keep using generate-image.py for text-to-image requests.
+
+After successful conversion, report the actual SVG file path.
+Never claim success unless the helper reports a successful result.
+EOF
+        fi
+    } | write_once "$d/data/SOUL.md"
+    if (( SVG_ACTIVE )) && ! grep -Fq '## LocalEnv SVG Vectorization' "$d/data/SOUL.md"; then
+        warn "Existing SOUL.md has no SVG instruction. It was preserved; see README for manual integration."
+    fi
     if ! grep -Fq '## LocalEnv Image Generation' "$d/data/SOUL.md"; then
         warn "Existing SOUL.md has no LocalEnv image instruction. It was preserved; review it manually."
     fi
 }
 
 wait_http() {
-    local url=$1 label=$2 i
-    for ((i=1; i<=60; i++)); do
+    local url=$1 label=$2 tries=${3:-60} i
+    for ((i=1; i<=tries; i++)); do
         if curl -fsS --max-time 5 -o /dev/null "$url" 2>/dev/null; then
             log "$label reachable."
             return 0
@@ -830,14 +1150,56 @@ start_services() {
     for module in "${MODULES[@]}"; do
         compose "$module" config --quiet
     done
+    if (( SVG_ACTIVE )); then
+        local cid desired
+        cid=$(compose comfyui ps -a -q comfyui)
+        desired=$(compose comfyui config --format json | jq -er '.services.comfyui.image')
+        if [[ -n "$cid" && "$(docker inspect "$cid" --format '{{.Config.Image}}')" != "$desired" ]]; then
+            die "ComfyUI container uses a different image; close active jobs and recreate it manually before retrying."
+        fi
+    fi
     # Existing containers are not recreated by this installer.
     for module in llama.cpp searxng firecrawl comfyui; do
         compose "$module" up -d --no-build --no-recreate
     done
     wait_http 'http://127.0.0.1:18434/health' llama.cpp
     wait_http 'http://127.0.0.1:18080/' SearXNG
-    wait_http 'http://127.0.0.1:8188/system_stats' ComfyUI
+    # A fresh ComfyUI container may take several minutes to change ownership.
+    wait_http 'http://127.0.0.1:8188/system_stats' ComfyUI 180
     wait_firecrawl
+}
+
+smoke_svg() {
+    local sample
+    sample=$(mktemp --suffix=.png "$ROOT/hermes/data/.localenv-svg-smoke.XXXXXX")
+    if ! python3 - "$sample" <<'PY'
+import struct
+import sys
+import zlib
+from pathlib import Path
+
+def chunk(kind, data):
+    return (struct.pack(">I", len(data)) + kind + data
+            + struct.pack(">I", zlib.crc32(kind + data) & 0xffffffff))
+
+w, h = 256, 128
+row = b"\x00" + bytes([255, 0, 0]) * 128 + bytes([0, 0, 255]) * 128
+Path(sys.argv[1]).write_bytes(
+    b"\x89PNG\r\n\x1a\n"
+    + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+    + chunk(b"IDAT", zlib.compress(row * h))
+    + chunk(b"IEND", b""))
+PY
+    then
+        rm -f -- "$sample"
+        die "Could not create the SVG smoke-test input."
+    fi
+    if ! compose hermes run --rm -T hermes /opt/hermes/.venv/bin/python \
+        /opt/data/bin/generate-svg.py "/opt/data/$(basename "$sample")" </dev/null; then
+        rm -f -- "$sample"
+        die "Unlimited-SVG smoke test failed."
+    fi
+    rm -f -- "$sample"
 }
 
 verify_services() {
@@ -855,6 +1217,15 @@ verify_services() {
         /opt/hermes/.venv/bin/python -c "import faster_whisper, piper; print(\"Local speech dependencies available\")"
     ' </dev/null
     install_official_skill
+    if (( SVG_ACTIVE )); then
+        curl -fsS --max-time 30 http://127.0.0.1:8188/object_info |
+            jq -e 'has("UnlimitedSVGLoader") and has("UnlimitedSVGGenerate") and has("SaveSVGNode") and has("PreviewAny")' >/dev/null ||
+            die "Unlimited-SVG nodes unavailable. Inspect ComfyUI logs."
+        curl -fsS --max-time 30 http://127.0.0.1:8188/object_info/UnlimitedSVGLoader |
+            jq -e --arg model "$SVG_MODEL" '.UnlimitedSVGLoader.input.required.model_name[1].options | index($model) != null' >/dev/null ||
+            die "Unlimited-SVG checkpoint not visible to ComfyUI."
+        log "Unlimited-SVG nodes and checkpoint verified."
+    fi
     compose hermes run --rm -T hermes sh -c '
         /opt/hermes/.venv/bin/python \
             /opt/data/skills/creative/comfyui/scripts/check_deps.py \
@@ -875,6 +1246,7 @@ verify_services() {
             /opt/hermes/.venv/bin/python /opt/data/bin/generate-image.py \
                 "A serene mountain cabin by a lake at sunrise, photorealistic" --seed 42
         ' </dev/null
+        if (( SVG_ACTIVE )); then smoke_svg; fi
         # The live Internet tests depend on upstream websites and engines.
         if ! curl -fsS --max-time 90 --get http://127.0.0.1:18080/search \
             --data-urlencode 'q=llama.cpp GitHub' --data-urlencode 'format=json' |
@@ -895,11 +1267,17 @@ record_installation() {
     tmp=$(mktemp "$ROOT/.images.XXXXXX")
     {
         printf '# LocalEnv image references — %s UTC\n' "$(date -u +%FT%TZ)"
-        printf '# Existing Compose references are preserved. Fresh modules are digest-pinned.\n'
+        printf '# Registry image bases are digest-pinned; local builds are recorded separately.\n'
         for module in "${MODULES[@]}"; do
             printf '\n[%s]\n' "$module"
             compose "$module" config --images
         done
+        if (( SVG_ACTIVE )); then
+            printf '\n[unlimited-svg]\n'
+            printf '# Base: %s\n' "$(awk '/^FROM / {print $2; exit}' "$ROOT/comfyui/Dockerfile.unlimited-svg")"
+            printf '# Local image ID: %s\n' "$(docker image inspect "$(compose comfyui config --format json | jq -er '.services.comfyui.image')" --format '{{.Id}}')"
+            printf '# Node revision: %s\n# Model revision: %s\n# Model SHA256: %s\n' "$SVG_NODE_REV" "$SVG_MODEL_REV" "$SVG_SHA"
+        fi
     } > "$tmp" || { rm -f "$tmp"; die "Cannot record image references."; }
     mv -f -- "$tmp" "$ROOT/images.lock"
     log "Image references recorded in $ROOT/images.lock."
@@ -911,6 +1289,11 @@ main() {
         usage
         printf '\nMode: %s\nRoot: %s\nModules: %s\n' "$MODE" "$ROOT" "${MODULES[*]}"
         printf 'Existing Compose/config/model files are never overwritten. Only fresh modules resolve releases.\n'
+        if (( SVG )); then
+            printf 'Unlimited-SVG: enabled on fresh ComfyUI; existing PNG-only projects are not migrated.\n'
+        else
+            printf 'Unlimited-SVG: skipped (existing SVG installations are not removed).\n'
+        fi
         return
     fi
     preflight
@@ -918,6 +1301,7 @@ main() {
     setup_searxng
     setup_firecrawl
     setup_comfy
+    setup_svg
     setup_hermes
     start_services
     record_installation
