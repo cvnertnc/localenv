@@ -68,14 +68,45 @@ This command requires public access to the repository; for a private repository,
 | Firecrawl | API, Playwright, and NUQ PostgreSQL together, if the same stable release tag exists for all three |
 | SearXNG | Pinned, tested image (rolling release distribution) |
 | Redis and RabbitMQ | Pinned images tested with Firecrawl |
+| Translator (optional) | Pinned, tested PDFMathTranslate Next / BabelDOC image |
 
 If a corresponding release Docker tag is unavailable or cannot be pulled, the script uses the relevant tested digest and prints a warning. The three Firecrawl images are selected as a group; images from different releases are not mixed. A rolling `latest` tag is never used on its own. The ComfyUI version follows the Docker package's release schedule.
 
 Registry images in newly generated Compose files are pinned by SHA256 digest. Unlimited-SVG uses a locally built ComfyUI image derived from the selected pinned base; the Dockerfile adds GCC, libc and matching Python development headers for Triton. The package versions come from the base distribution repositories, so the local build is not guaranteed to be byte-for-byte reproducible. The `~/.localenv/images.lock` file records the Compose image references. The `--tested` mode uses the images employed in this project as of December 25, 2026. Unlimited-SVG was tested with those images on December 26, 2026. The script contains the digests for Hermes v1.0.7, ComfyUI Docker v2.3.0 (ComfyUI v0.49.0), and the other components.
 
-Re-running the installer does not modify existing Compose or configuration files, personal data, or models; it does not upgrade existing image references either. Upgrading an existing module to a new release should be a separate, controlled operation. If a SHA256 checksum does not match, the existing model is not overwritten. Interrupted model downloads can resume from their `.part` files.
+Re-running the installer does not modify existing Compose or configuration files, personal data, or models (the explicitly enabled Translator may append a missing preset with a backup); it does not upgrade existing image references either. Upgrading an existing module to a new release should be a separate, controlled operation. If a SHA256 checksum does not match, the existing model is not overwritten. Interrupted model downloads can resume from their `.part` files.
 
 The SVG custom node is pinned to Git commit `13ba5e52b2fc2dff2ac1ff94b66ae64bc04c4f7f`; the 2.18 GiB W4A8 checkpoint is pinned to model revision `7b6f662db9b2826f0ce59cd743895c3e79191628` and verified by SHA256. The local image ID, base digest, and SVG revisions are recorded in `images.lock` when SVG is enabled. The installer does not automatically migrate existing PNG-only ComfyUI installations. An existing compatible manual SVG installation is preserved. `--no-svg` never removes existing SVG files or switches the existing image.
+
+## Optional local PDF Translator
+
+PDFMathTranslate Next / BabelDOC uses the existing local llama.cpp server and a separate Hy-MT3-7B Q5_K_M translation preset. It is opt-in: the default installation remains unchanged. Translation inference uses the GPU through llama.cpp; the Translator container itself uses CPU resources for document processing.
+
+For a full installation with Translator:
+
+```bash
+bash install.sh --tested --with-translator
+```
+
+For an existing installation with a running llama.cpp service, add or verify only Translator:
+
+```bash
+bash install.sh --translator-only --plan
+bash install.sh --translator-only
+```
+
+The Translator image is pinned to the user-tested PDFMathTranslate Next 2.10.2 / BabelDOC v0.7.1 image digest in both modes. The Hy-MT3 quantization is pinned to [Xylolabs revision 582cf419](https://huggingface.co/Xylolabs/Hy-MT3-7B-GGUF/commit/582cf419e80eff08b50cc0971a43bf3acf75cd79) and verified by SHA256. The model requires approximately 5.37 GB of additional disk space, excluding the image and caches. An existing checkpoint with a different checksum is preserved and the installer stops.
+
+The optional installer adds a missing named translation preset to `llama.cpp/presets.ini` only after backing up the original. If the preset already exists, it is kept unchanged. The installer does not restart or recreate running llama.cpp or Translator containers; existing Compose files and caches are preserved. If llama.cpp does not expose the preset yet, finish any active jobs, restart the llama.cpp service manually, and rerun the Translator installation:
+
+```bash
+cd ~/.localenv/llama.cpp
+docker compose restart llama-cpp
+```
+
+Open [http://127.0.0.1:17860](http://127.0.0.1:17860). Place books in `~/.localenv/translator/books/input/`; the output folder is `books/output/`. A read-only mount supplies the existing llama.cpp API key. Fresh configurations expose only the local OpenAI-compatible provider and bind the web interface to localhost. No upstream source-code patches are needed.
+
+The first setup needs network access for the image, model, and any document-processing assets not yet cached. After those assets are available, translation uses the local model without an external inference API. PDF layout and mathematical expressions may still contain errors; check the bilingual output against the original. The generated Compose and installer integration must still be tested on a fresh Docker/WSL environment.
 
 ## Architecture
 
@@ -86,6 +117,7 @@ The SVG custom node is pinned to Git commit `13ba5e52b2fc2dff2ac1ff94b66ae64bc04
 ├── searxng/         # Local search server
 ├── firecrawl/       # API, Playwright, PostgreSQL, Redis, RabbitMQ
 ├── comfyui/         # GPU, FLUX.2 Klein 4B FP8 + Unlimited-SVG
+├── translator/      # Optional local PDF translation, books and profiles
 └── images.lock     # Installed Compose image references
 ```
 
@@ -98,6 +130,7 @@ Each module has its own Compose project. Services communicate over the shared `l
 | Firecrawl | `http://firecrawl:3002` | `http://127.0.0.1:3002` |
 | ComfyUI | `http://comfyui:8188` | `http://127.0.0.1:8188` |
 | Hermes | CLI | No host port by default |
+| Translator (optional) | `http://translator:7860` | `http://127.0.0.1:17860` |
 
 llama.cpp, SearXNG, Firecrawl, and ComfyUI start in the background. The Hermes Gateway does not start automatically. Launch Hermes through its CLI whenever needed.
 
@@ -191,6 +224,7 @@ The individual components, including basic SVG generation through Hermes and PNG
 - [Firecrawl](https://github.com/firecrawl/firecrawl)
 - [ComfyUI](https://github.com/Comfy-Org/ComfyUI) and [ComfyUI Docker](https://github.com/thelastblt/comfyui-docker)
 - [Unlimited-SVG](https://github.com/baidu/Unlimited-SVG), [ComfyUI custom node](https://github.com/NidAll/ComfyUI-Unlimited-SVG) and [checkpoint](https://huggingface.co/NidAll/Unlimited-SVG-ComfyUI)
+- [PDFMathTranslate Next](https://github.com/PDFMathTranslate-next/PDFMathTranslate-next), [BabelDOC](https://github.com/funstory-ai/BabelDOC), [Hy-MT3](https://huggingface.co/tencent/Hy-MT3-7B), and [Xylolabs GGUF](https://huggingface.co/Xylolabs/Hy-MT3-7B-GGUF)
 - [faster-whisper](https://github.com/SYSTRAN/faster-whisper)
 - [Piper voices](https://huggingface.co/rhasspy/piper-voices)
 

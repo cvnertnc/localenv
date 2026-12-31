@@ -10,6 +10,8 @@ PLAN=0
 SMOKE=0
 SVG=1
 SVG_ACTIVE=0
+TRANSLATOR=0
+TRANSLATOR_ONLY=0
 MODULES=(llama.cpp hermes searxng firecrawl comfyui)
 MODEL=Qwen3.5-9B-Q5_K_M
 
@@ -27,6 +29,11 @@ SVG_NODE_REV=13ba5e52b2fc2dff2ac1ff94b66ae64bc04c4f7f
 SVG_MODEL_REV=7b6f662db9b2826f0ce59cd743895c3e79191628
 SVG_MODEL=unlimited-svg-hybrid-w4a8.safetensors
 SVG_SHA=d6aeacf48a624e4fa4c76b9a93e72356cfd419e6966bb12c4e9d1a4d28df95a9
+TRANSLATOR_TEST='awwaawwa/pdfmathtranslate-next@sha256:d7ff3755f8ae93a7d42a655ce228722990dbdddd5eaff7ea86ee8a3fb80bf453'
+TRANSLATION_MODEL=Hy-MT3-7B-Q5_K_M
+TRANSLATION_PRESET=Hy-MT3-7B-Q5_K_M-Translate
+TRANSLATION_MODEL_REV=582cf419e80eff08b50cc0971a43bf3acf75cd79
+TRANSLATION_MODEL_SHA=1058956417c3e61a290b555077d6dd8048b33a66e489df465e778718c2e3dd52
 
 log() { printf '[LocalEnv] %s\n' "$*" >&2; }
 warn() { printf '[LocalEnv] WARNING: %s\n' "$*" >&2; }
@@ -34,7 +41,7 @@ die() { printf '[LocalEnv] ERROR: %s\n' "$*" >&2; exit 1; }
 
 usage() {
     cat <<'HELP'
-Usage: bash install.sh [--tested | --stable] [--no-svg] [--plan] [--smoke-test]
+Usage: bash install.sh [--tested | --stable] [--no-svg] [--with-translator | --translator-only] [--plan] [--smoke-test]
 
   --stable       Default on a new module: latest published stable release
                  when a matching Docker tag is available; otherwise the
@@ -42,6 +49,9 @@ Usage: bash install.sh [--tested | --stable] [--no-svg] [--plan] [--smoke-test]
   --tested       Use the tested image digests on new modules.
   --plan         Explain the installation without writing or downloading.
   --no-svg       Skip Unlimited-SVG on fresh installations; never removes it.
+  --with-translator  Also install the optional local PDF Translator and Hy-MT3.
+  --translator-only  Add/verify Translator on an existing LocalEnv llama.cpp;
+                     do not install or restart the other modules.
   --smoke-test   Run LLM inference, PNG generation and SVG conversion (if enabled).
   --help         Show this message.
 
@@ -61,11 +71,21 @@ parse_args() {
             --plan) PLAN=1 ;;
             --smoke-test) SMOKE=1 ;;
             --no-svg) SVG=0 ;;
+            --with-translator) TRANSLATOR=1 ;;
+            --translator-only) TRANSLATOR=1; TRANSLATOR_ONLY=1 ;;
             --help|-h) usage; exit 0 ;;
             *) die "Unknown option: $1 (see --help)" ;;
         esac
         shift
     done
+    if (( TRANSLATOR_ONLY && SMOKE )); then
+        die "--translator-only does not run the full environment smoke test."
+    fi
+    if (( TRANSLATOR_ONLY )); then
+        MODULES=(translator)
+    elif (( TRANSLATOR )); then
+        MODULES+=(translator)
+    fi
 }
 
 compose() {
@@ -337,6 +357,138 @@ EOF
         dc2a39aef291f91a9116ad214058da0d86eb648743a124bd8c333787c4b9c91c
     download_verified "$hf/mmproj-BF16.gguf" "$d/models/$MODEL/mmproj-BF16.gguf" \
         853698ce7aa6c7ba732478bad280240969ddf7b0fcbf93900046f63903a83383
+}
+
+# Optional module: the only modification to existing llama.cpp configuration
+# is adding a missing, named preset, after saving the complete original.
+ensure_translation_preset() {
+    local file="$ROOT/llama.cpp/presets.ini" count tmp backup
+    [[ -f "$file" && ! -L "$file" ]] || die "Expected a regular llama.cpp presets.ini; restore it first."
+    count=$(awk -v preset="[$TRANSLATION_PRESET]" '
+        { sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "") }
+        $0 == preset { n++ }
+        END { print n+0 }
+    ' "$file")
+    [[ "$count" -le 1 ]] || die "Duplicate $TRANSLATION_PRESET sections in $file."
+    if (( count == 1 )); then
+        log "Preserved existing $TRANSLATION_PRESET preset."
+        return
+    fi
+    backup=$(mktemp "$file.before-translator.XXXXXX")
+    cp -p -- "$file" "$backup"
+    tmp=$(mktemp "$file.translator.XXXXXX")
+    if ! cp -p -- "$file" "$tmp"; then rm -f -- "$tmp"; die "Cannot copy $file"; fi
+    if ! cat >> "$tmp" <<'EOF'
+
+[Hy-MT3-7B-Q5_K_M-Translate]
+model = /models/Hy-MT3-7B-Q5_K_M/Hy-MT3-7B-Q5_K_M.gguf
+ctx-size = 8192
+batch-size = 2048
+ubatch-size = 512
+flash-attn = on
+cache-type-k = q8_0
+cache-type-v = q8_0
+fit = on
+fit-target = 1024
+n-gpu-layers = auto
+jinja = 1
+EOF
+    then
+        rm -f -- "$tmp"
+        die "Cannot append translation preset; original retained."
+    fi
+    if ! cmp -s -- "$file" "$backup"; then
+        rm -f -- "$tmp"
+        die "presets.ini changed during the installation; original retained."
+    fi
+    mv -- "$tmp" "$file"
+    log "Added $TRANSLATION_PRESET; original backed up to $backup"
+}
+
+preflight_translator_only() {
+    local cmd
+    [[ "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]] ||
+        die "This recipe targets Linux x86_64 / WSL2."
+    (( EUID != 0 )) || die "Run as your normal user, not root/sudo."
+    for cmd in docker curl jq sha256sum flock mktemp cmp; do
+        command -v "$cmd" >/dev/null || die "Required command not found: $cmd"
+    done
+    docker info >/dev/null 2>&1 || die "Docker daemon is not accessible."
+    docker compose version >/dev/null 2>&1 || die "Docker Compose plugin is required."
+    configured llama.cpp || die "Install LocalEnv llama.cpp before using --translator-only."
+    [[ -s "$ROOT/llama.cpp/api-key" ]] || die "Existing llama.cpp API key file is missing."
+    exec 9>"$ROOT/.install.lock"
+    flock -n 9 || die "Another LocalEnv installation is running."
+    [[ "$(docker network inspect localenv --format '{{.Driver}}')" == bridge ]] ||
+        die "Existing localenv bridge network is required."
+}
+
+setup_translator() {
+    local d="$ROOT/translator"
+    local model_dir="$ROOT/llama.cpp/models/$TRANSLATION_MODEL"
+    local url="https://huggingface.co/Xylolabs/Hy-MT3-7B-GGUF/resolve/$TRANSLATION_MODEL_REV/$TRANSLATION_MODEL.gguf"
+    [[ -s "$ROOT/llama.cpp/api-key" ]] || die "Existing llama.cpp API key file is missing."
+    mkdir -p "$model_dir" "$d/books/input/.profiles" "$d/books/output"
+    # Existing checkpoints are verified, never overwritten or silently replaced.
+    download_verified "$url" "$model_dir/$TRANSLATION_MODEL.gguf" "$TRANSLATION_MODEL_SHA"
+    ensure_translation_preset
+    if ! configured translator; then
+        ensure_image "$TRANSLATOR_TEST" || die "Cannot pull tested Translator image."
+        write_once "$d/compose.yaml" <<'EOF'
+name: translator
+services:
+  translator:
+    image: awwaawwa/pdfmathtranslate-next@sha256:d7ff3755f8ae93a7d42a655ce228722990dbdddd5eaff7ea86ee8a3fb80bf453
+    restart: unless-stopped
+    init: true
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        exec pdf2zh --gui --server-port 7860 \
+          --openaicompatible --enabled-services OpenAICompatible \
+          --openai-compatible-base-url http://llama-cpp:18434/v1 \
+          --openai-compatible-model Hy-MT3-7B-Q5_K_M-Translate \
+          --openai-compatible-api-key "$$(cat /run/secrets/llama-api-key)" \
+          --openai-compatible-timeout 600 --lang-in en --lang-out tr \
+          --qps 1 --pool-max-workers 1 --no-auto-extract-glossary \
+          --disable-config-auto-save --disable-gui-sensitive-input \
+          --output /books/output
+    environment:
+      GRADIO_SERVER_NAME: 0.0.0.0
+    ports:
+      - "127.0.0.1:17860:7860"
+    volumes:
+      - ./books:/books
+      - translator-config:/root/.config/pdf2zh
+      - translator-cache:/root/.cache
+      - ../llama.cpp/api-key:/run/secrets/llama-api-key:ro
+    networks: [localenv]
+networks:
+  localenv:
+    external: true
+volumes:
+  translator-config:
+  translator-cache:
+EOF
+    fi
+}
+
+start_translator() {
+    compose translator config --quiet
+    # Do not restart llama.cpp automatically: another local job may be using it.
+    if ! auth_curl --max-time 20 http://127.0.0.1:18434/v1/models |
+        jq -e --arg model "$TRANSLATION_PRESET" 'any(.data[]?; .id == $model)' >/dev/null; then
+        die "Translation preset is not visible in llama.cpp. When no GPU jobs are running, start/restart the existing llama.cpp service and re-run the installer."
+    fi
+    compose translator up -d --no-build --no-recreate
+    wait_http 'http://127.0.0.1:17860/' Translator 120
+    compose translator exec -T translator /bin/sh -ec '
+        test -s /run/secrets/llama-api-key
+        test -d /books/input
+        test -d /books/output
+        pdf2zh --help >/dev/null
+    '
+    log "Translator is available at http://127.0.0.1:17860"
 }
 
 setup_searxng() {
@@ -1167,6 +1319,9 @@ start_services() {
     # A fresh ComfyUI container may take several minutes to change ownership.
     wait_http 'http://127.0.0.1:8188/system_stats' ComfyUI 180
     wait_firecrawl
+    if (( TRANSLATOR )); then
+        start_translator
+    fi
 }
 
 smoke_svg() {
@@ -1288,7 +1443,15 @@ main() {
     if (( PLAN )); then
         usage
         printf '\nMode: %s\nRoot: %s\nModules: %s\n' "$MODE" "$ROOT" "${MODULES[*]}"
-        printf 'Existing Compose/config/model files are never overwritten. Only fresh modules resolve releases.\n'
+        printf 'Existing Compose/config/model files are preserved. Only fresh modules resolve releases.\n'
+        if (( TRANSLATOR )); then
+            printf 'Translator: optional, tested digest, Hy-MT3 Q5_K_M, local API, 127.0.0.1:17860.\n'
+            printf 'A missing translation preset is added with a backup; running llama.cpp is never restarted automatically.\n'
+        fi
+        if (( TRANSLATOR_ONLY )); then
+            printf 'Translator-only: no other modules are installed or upgraded.\n'
+            return
+        fi
         if (( SVG )); then
             printf 'Unlimited-SVG: enabled on fresh ComfyUI; existing PNG-only projects are not migrated.\n'
         else
@@ -1296,8 +1459,18 @@ main() {
         fi
         return
     fi
+    if (( TRANSLATOR_ONLY )); then
+        preflight_translator_only
+        setup_translator
+        start_translator
+        log "Translator installation and basic verification complete."
+        return
+    fi
     preflight
     setup_llama
+    if (( TRANSLATOR )); then
+        setup_translator
+    fi
     setup_searxng
     setup_firecrawl
     setup_comfy
@@ -1312,5 +1485,5 @@ main() {
 }
 
 # Keep the entry point at the end, so a truncated curl stream does not start installation.
-trap 'printf "[LocalEnv] Installation stopped (line %s). Existing files were not overwritten.\n" "$LINENO" >&2' ERR
+trap 'printf "[LocalEnv] Installation stopped (line %s). Check the messages above; existing model and book files were not overwritten.\n" "$LINENO" >&2' ERR
 main "$@"
