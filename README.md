@@ -68,14 +68,78 @@ This command requires public access to the repository; for a private repository,
 | Firecrawl | API, Playwright, and NUQ PostgreSQL together, if the same stable release tag exists for all three |
 | SearXNG | Pinned, tested image (rolling release distribution) |
 | Redis and RabbitMQ | Pinned images tested with Firecrawl |
+| Translator (optional) | Pinned, tested PDFMathTranslate Next / BabelDOC image |
 
 If a corresponding release Docker tag is unavailable or cannot be pulled, the script uses the relevant tested digest and prints a warning. The three Firecrawl images are selected as a group; images from different releases are not mixed. A rolling `latest` tag is never used on its own. The ComfyUI version follows the Docker package's release schedule.
 
 Registry images in newly generated Compose files are pinned by SHA256 digest. Unlimited-SVG uses a locally built ComfyUI image derived from the selected pinned base; the Dockerfile adds GCC, libc and matching Python development headers for Triton. The package versions come from the base distribution repositories, so the local build is not guaranteed to be byte-for-byte reproducible. The `~/.localenv/images.lock` file records the Compose image references. The `--tested` mode uses the images employed in this project as of December 25, 2026. Unlimited-SVG was tested with those images on December 26, 2026. The script contains the digests for Hermes v1.0.7, ComfyUI Docker v2.3.0 (ComfyUI v0.49.0), and the other components.
 
-Re-running the installer does not modify existing Compose or configuration files, personal data, or models; it does not upgrade existing image references either. Upgrading an existing module to a new release should be a separate, controlled operation. If a SHA256 checksum does not match, the existing model is not overwritten. Interrupted model downloads can resume from their `.part` files.
+Re-running the installer does not modify existing Compose or configuration files, personal data, or models (the explicitly enabled Translator may append a missing preset with a backup); it does not upgrade existing image references either. Upgrading an existing module to a new release should be a separate, controlled operation. If a SHA256 checksum does not match, the existing model is not overwritten. Interrupted model downloads can resume from their `.part` files.
 
 The SVG custom node is pinned to Git commit `13ba5e52b2fc2dff2ac1ff94b66ae64bc04c4f7f`; the 2.18 GiB W4A8 checkpoint is pinned to model revision `7b6f662db9b2826f0ce59cd743895c3e79191628` and verified by SHA256. The local image ID, base digest, and SVG revisions are recorded in `images.lock` when SVG is enabled. The installer does not automatically migrate existing PNG-only ComfyUI installations. An existing compatible manual SVG installation is preserved. `--no-svg` never removes existing SVG files or switches the existing image.
+
+## Optional local PDF Translator
+
+PDFMathTranslate Next / BabelDOC uses the existing local llama.cpp server and a separate Hy-MT3-7B Q5_K_M translation preset. It is opt-in: the default installation remains unchanged. Translation inference uses the GPU through llama.cpp; the Translator container itself uses CPU resources for document processing.
+
+For a full installation with Translator:
+
+```bash
+bash install.sh --tested --with-translator
+```
+
+For an existing installation with a running llama.cpp service, add or verify only Translator:
+
+```bash
+bash install.sh --translator-only --plan
+bash install.sh --translator-only
+```
+
+The Translator image is pinned to the user-tested PDFMathTranslate Next 2.10.2 / BabelDOC v0.7.1 image digest in both modes. The Hy-MT3 quantization is pinned to [Xylolabs revision 582cf419](https://huggingface.co/Xylolabs/Hy-MT3-7B-GGUF/commit/582cf419e80eff08b50cc0971a43bf3acf75cd79) and verified by SHA256. The model requires approximately 5.37 GB of additional disk space, excluding the image and caches. An existing checkpoint with a different checksum is preserved and the installer stops.
+
+The optional installer adds a missing named translation preset to `llama.cpp/presets.ini` only after backing up the original. If the preset already exists, it is kept unchanged. The installer does not restart or recreate running llama.cpp or Translator containers; existing Compose files and caches are preserved. If llama.cpp does not expose the preset yet, finish any active jobs, restart the llama.cpp service manually, and rerun the Translator installation:
+
+```bash
+cd ~/.localenv/llama.cpp
+docker compose restart llama-cpp
+```
+
+Open [http://127.0.0.1:17860](http://127.0.0.1:17860). Place books in `~/.localenv/translator/books/input/`; the output folder is `books/output/`. A read-only mount supplies the existing llama.cpp API key. Fresh configurations expose only the local OpenAI-compatible provider and bind the web interface to localhost. No upstream source-code patches are needed.
+
+The first setup needs network access for the image, model, and any document-processing assets not yet cached. After those assets are available, translation uses the local model without an external inference API. PDF layout and mathematical expressions may still contain errors; check the bilingual output against the original. The installer successfully verified the existing reference-machine Translator installation and exact model checksum. A fresh generated Compose installation still needs an end-to-end Docker/WSL test.
+
+### Book translation CLI
+
+With Translator running, put the source PDF in `~/.localenv/translator/books/input/`. The installer creates a `translate-book` command in `~/.local/bin/` (or use `~/.localenv/translator/translate-book` directly if that directory is not on PATH). Existing commands, files and user-edited profiles are not overwritten.
+
+```bash
+translate-book --list-profiles
+translate-book active-calculus.pdf --profile active-calculus --pages 34-35 --plan
+translate-book active-calculus.pdf --profile active-calculus --pages 34-35 --output-name calculus-sample
+translate-book calculus.pdf --profile math-en-tr
+translate-book technical-book.pdf --profile technical-en-tr
+```
+
+| Profile | Intended use |
+|---|---|
+| `general-en-tr` (default) | General English books |
+| `academic-en-tr` | Academic and scientific texts |
+| `technical-en-tr` | Technical texts and programming documentation |
+| `math-en-tr` | Mathematical texts, with the tested split threshold, minimum text length and formula font pattern |
+| `active-calculus` | The same mathematical settings plus the explicit metadata-only font rename for this specific PDF |
+
+The profiles are TOML files under `books/.localenv/profiles/`; previously created native PDF2zh profiles under `books/input/.profiles/` are not changed. Only the Active Calculus profile enables its font-name preparation recipe. General, academic and technical profiles are starting presets, not yet validated for all book types.
+
+- `--pages 34-35,53` selects **physical PDF page numbers**, one-based and in strictly increasing order. Subset preparation preserves the selected page content, and remaps internal bookmarks; original page labels and links to excluded pages are not restored.
+- `--plan` inspects the selection and creates no files or model requests.
+- `--prepare-only` copies/prepares and validates the PDF without translation. It creates an output directory, so use a different output name for the later translation.
+- `--part-size 50` is the default maximum pages per internal PDF2zh part; the tested engine requires at least 50.
+- `--bookmarks translate` (default) restores internal English bookmarks and additionally translates their titles using the local Hy-MT3 model. `keep` restores English titles only; `none` skips bookmark postprocessing. Invalid or failed title translations fall back to the original, and the result reports these warnings. Page destinations/hierarchy are preserved; exact zoom, external bookmarks and other advanced bookmark actions are not copied.
+- A CLI job acquires a local lock to prevent overlapping CLI book jobs. Do not run simultaneous GUI translations or other GPU jobs. The tool never restarts services.
+
+The tool creates a new directory under `books/output/` for each run, refuses overwrites, retains the prepared PDF, translation log and effective non-secret configuration, and creates the original mono and side-by-side dual PDFs. If internal bookmarks exist, it also creates an English-bookmarked mono and, by default, a Turkish-title mono; it creates an English-bookmarked dual copy only if the underlying output did not already have the expected internal bookmarks. `result.json` records the original page mapping, output names and warnings. A full file without a preparation recipe is copied byte for byte; subsets and the Active Calculus metadata recipe are verified by source text and pixels at 2× rendering scale before translation.
+
+Structural validation checks opening, page counts, side-by-side geometry and extracted text consistency; warnings are reported separately from translation quality. It cannot prove that translated mathematical expressions or wording are correct. For scanned/image-only PDFs, the tool reports the lack of extractable text but does not automatically enable OCR. Inference after image, model and asset setup uses only the fixed local API endpoint. No upstream projects are modified. The original PDF, raw outputs and existing runs are preserved; generated CLI/profile files are not silently replaced on reinstall.
 
 ## Architecture
 
@@ -86,6 +150,7 @@ The SVG custom node is pinned to Git commit `13ba5e52b2fc2dff2ac1ff94b66ae64bc04
 ├── searxng/         # Local search server
 ├── firecrawl/       # API, Playwright, PostgreSQL, Redis, RabbitMQ
 ├── comfyui/         # GPU, FLUX.2 Klein 4B FP8 + Unlimited-SVG
+├── translator/      # Optional local PDF translation, books and profiles
 └── images.lock     # Installed Compose image references
 ```
 
@@ -98,6 +163,7 @@ Each module has its own Compose project. Services communicate over the shared `l
 | Firecrawl | `http://firecrawl:3002` | `http://127.0.0.1:3002` |
 | ComfyUI | `http://comfyui:8188` | `http://127.0.0.1:8188` |
 | Hermes | CLI | No host port by default |
+| Translator (optional) | `http://translator:7860` | `http://127.0.0.1:17860` |
 
 llama.cpp, SearXNG, Firecrawl, and ComfyUI start in the background. The Hermes Gateway does not start automatically. Launch Hermes through its CLI whenever needed.
 
@@ -191,6 +257,7 @@ The individual components, including basic SVG generation through Hermes and PNG
 - [Firecrawl](https://github.com/firecrawl/firecrawl)
 - [ComfyUI](https://github.com/Comfy-Org/ComfyUI) and [ComfyUI Docker](https://github.com/thelastblt/comfyui-docker)
 - [Unlimited-SVG](https://github.com/baidu/Unlimited-SVG), [ComfyUI custom node](https://github.com/NidAll/ComfyUI-Unlimited-SVG) and [checkpoint](https://huggingface.co/NidAll/Unlimited-SVG-ComfyUI)
+- [PDFMathTranslate Next](https://github.com/PDFMathTranslate-next/PDFMathTranslate-next), [BabelDOC](https://github.com/funstory-ai/BabelDOC), [Hy-MT3](https://huggingface.co/tencent/Hy-MT3-7B), and [Xylolabs GGUF](https://huggingface.co/Xylolabs/Hy-MT3-7B-GGUF)
 - [faster-whisper](https://github.com/SYSTRAN/faster-whisper)
 - [Piper voices](https://huggingface.co/rhasspy/piper-voices)
 

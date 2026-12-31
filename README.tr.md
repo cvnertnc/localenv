@@ -73,9 +73,72 @@ Release'e karşılık gelen Docker etiketi yoksa veya çekilemiyorsa ilgili test
 
 Yeni Compose dosyalarındaki registry imajları SHA256 digest ile sabitlenir. Unlimited-SVG, seçilen sabitlenmiş ComfyUI tabanından yerel olarak oluşturulan imajı kullanır; Dockerfile Triton için GCC, libc ve uyumlu Python geliştirme başlıklarını ekler. Paketler taban dağıtımın depolarından alındığından yerel imajın bayt düzeyinde aynı şekilde oluşması garanti edilmez. `~/.localenv/images.lock` dosyası Compose imaj referanslarını kaydeder. `--tested` modu, bu projede 25 Aralık 2026 itibarıyla kullanılan imajları esas alır. Unlimited-SVG bu imajlarla 26 Aralık 2026 tarihinde test edildi. Bu moddaki Hermes v1.0.7, ComfyUI Docker v2.3.0 (ComfyUI v0.49.0) ve diğer bileşenlerin digest'leri betikte yer alır.
 
-Yeniden çalıştırma var olan Compose/config dosyalarını, kişisel verileri ve modelleri değiştirmez; mevcut imaj referanslarını da yükseltmez. Var olan bir modülün yeni release'e yükseltilmesi ayrı, kontrollü bir işlem olmalıdır. SHA256 uyuşmazlığında modelin üzerine yazılmaz. Kesintiye uğrayan model indirmeleri `.part` dosyasıyla devam edebilir.
+Yeniden çalıştırma var olan Compose/config dosyalarını, kişisel verileri ve modelleri değiştirmez (açıkça etkinleştirilen Translator eksik preset’i yedek alarak ekleyebilir); mevcut imaj referanslarını da yükseltmez. Var olan bir modülün yeni release'e yükseltilmesi ayrı, kontrollü bir işlem olmalıdır. SHA256 uyuşmazlığında modelin üzerine yazılmaz. Kesintiye uğrayan model indirmeleri `.part` dosyasıyla devam edebilir.
 
 SVG custom node'u `13ba5e52b2fc2dff2ac1ff94b66ae64bc04c4f7f` Git commit'ine; 2,18 GiB boyutundaki W4A8 model ise `7b6f662db9b2826f0ce59cd743895c3e79191628` revizyonuna sabitlenir ve SHA256 ile doğrulanır. SVG etkinse yerel imaj ID'si, taban digest'i ve SVG revizyonları `images.lock` dosyasına kaydedilir. Mevcut yalnızca PNG destekli ComfyUI kurulumları otomatik olarak SVG'ye geçirilmez. Uyumlu, önceden elle kurulmuş SVG ortamı korunur. `--no-svg` mevcut SVG dosyalarını silmez veya imajı değiştirmez.
+
+## İsteğe bağlı yerel PDF Translator
+
+PDFMathTranslate Next / BabelDOC, mevcut yerel llama.cpp sunucusunu ve ayrı Hy-MT3-7B Q5_K_M çeviri preset'ini kullanır. Modül isteğe bağlıdır; varsayılan kurulum değişmez. Model çıkarımı llama.cpp üzerinden GPU'da, belge işleme ise Translator container'ında CPU üzerinde çalışır.
+
+Translator ile birlikte tam kurulum:
+
+```bash
+bash install.sh --tested --with-translator
+```
+
+Çalışan bir llama.cpp servisine sahip mevcut LocalEnv kurulumunda yalnızca Translator'ı eklemek veya doğrulamak için:
+
+```bash
+bash install.sh --translator-only --plan
+bash install.sh --translator-only
+```
+
+Translator imajı her iki modda da kullanıcının test ettiği PDFMathTranslate Next 2.10.2 / BabelDOC v0.7.1 digest'ine sabitlenmiştir. Hy-MT3 quantization dosyası [Xylolabs 582cf419 revizyonuna](https://huggingface.co/Xylolabs/Hy-MT3-7B-GGUF/commit/582cf419e80eff08b50cc0971a43bf3acf75cd79) sabitlenir ve SHA256 ile doğrulanır. Model ek olarak yaklaşık 5,37 GB disk alanı gerektirir; imaj ve önbellekler buna dahil değildir. Farklı SHA256 değerine sahip mevcut model korunur ve kurulum durur.
+
+İsteğe bağlı kurucu, eksik çeviri preset'ini `llama.cpp/presets.ini` dosyasına yalnızca orijinalini yedekledikten sonra ekler. Preset zaten varsa değişmeden korunur. Kurucu çalışan llama.cpp veya Translator container'larını yeniden başlatmaz/oluşturmaz; mevcut Compose dosyaları ve önbellekler korunur. llama.cpp henüz preset'i sunmuyorsa, aktif işler tamamlandıktan sonra llama.cpp servisini elle yeniden başlatın ve Translator kurulumunu tekrarlayın:
+
+```bash
+cd ~/.localenv/llama.cpp
+docker compose restart llama-cpp
+```
+
+Web arayüzü: [http://127.0.0.1:17860](http://127.0.0.1:17860). Kitaplar `~/.localenv/translator/books/input/`, çıktılar `books/output/` dizininde bulunur. Mevcut llama.cpp API anahtarı salt okunur olarak bağlanır. Yeni yapılandırmalar yalnızca yerel OpenAI uyumlu sağlayıcıyı etkinleştirir ve web arayüzünü localhost'a bağlar. Upstream kaynak kodlarına yama gerekmez.
+
+İlk kurulum imaj, model ve önbellekte bulunmayan belge işleme varlıkları için internet gerektirir. Bu varlıklar hazır olduğunda çeviri harici çıkarım API'si olmadan yerel modelle yapılır. Matematiksel ifadelerde ve PDF düzeninde hata kalabilir; çift dilli çıktıyı orijinaliyle karşılaştırın. Mevcut referans bilgisayardaki Translator kurulumu ve modelin SHA256 değeri yeni kurucuyla başarıyla doğrulanmıştır. Kurucunun ürettiği Compose dosyasının yeni bir Docker/WSL ortamında uçtan uca testi henüz yapılmamıştır.
+
+### Kitap çeviri CLI aracı
+
+Translator çalışırken kaynak PDF'yi `~/.localenv/translator/books/input/` dizinine koyun. Kurucu `~/.local/bin/` altında `translate-book` komutunu oluşturur (bu dizin PATH'te değilse doğrudan `~/.localenv/translator/translate-book` kullanın). Mevcut komutların, dosyaların ve kullanıcı tarafından düzenlenen profillerin üzerine yazılmaz.
+
+```bash
+translate-book --list-profiles
+translate-book active-calculus.pdf --profile active-calculus --pages 34-35 --plan
+translate-book active-calculus.pdf --profile active-calculus --pages 34-35 --output-name calculus-sample
+translate-book calculus.pdf --profile math-en-tr
+translate-book technical-book.pdf --profile technical-en-tr
+```
+
+| Profil | Kullanım amacı |
+|---|---|
+| `general-en-tr` (varsayılan) | Genel İngilizce kitaplar |
+| `academic-en-tr` | Akademik ve bilimsel metinler |
+| `technical-en-tr` | Teknik metinler ve programlama belgeleri |
+| `math-en-tr` | Test edilen satır ayırma eşiği, minimum metin uzunluğu ve formül font kalıbıyla matematik metinleri |
+| `active-calculus` | Aynı matematik ayarları ve yalnızca bu PDF'ye özgü font metadata yeniden adlandırması |
+
+Profiller `books/.localenv/profiles/` altında TOML dosyalarıdır. Önceden `books/input/.profiles/` altında oluşturulmuş native PDF2zh profilleri değiştirilmez. Active Calculus font düzenlemesi yalnızca `active-calculus` profiliyle etkinleşir. Genel, akademik ve teknik profiller başlangıç ayarlarıdır; henüz tüm kitap türlerinde doğrulanmamıştır.
+
+- `--pages 34-35,53`, 1'den başlayan **fiziksel PDF sayfalarını** artan sırayla seçer. Alt kümede seçili sayfa içeriği korunur ve iç yer imleri yeniden eşlenir; orijinal sayfa etiketleri ve dışarıda bırakılan sayfalara bağlantılar geri yüklenmez.
+- `--plan` seçimi inceler, hiçbir dosya oluşturmaz ve model isteği göndermez.
+- `--prepare-only` çeviri yapmadan PDF'yi hazırlar ve doğrular. Çıktı dizini oluşturduğu için sonraki çeviride farklı bir çıktı adı kullanın.
+- `--part-size 50` varsayılan PDF2zh parça sayfa sınırıdır; test edilen sürüm en az 50 gerektirir.
+- `--bookmarks translate` (varsayılan) iç yer imlerini İngilizce olarak geri yükler ve ayrıca yerel Hy-MT3 modeliyle Türkçe başlıklarını üretir. `keep` yalnızca orijinal başlıkları geri yükler; `none` son işlemeyi atlar. Başarısız veya geçersiz başlık çevirileri İngilizceye geri döner, sonuçta uyarı raporlanır. Sayfa hedefleri ve hiyerarşi korunur; zoom, harici yer imleri ve gelişmiş yer imi eylemleri kopyalanmaz.
+- Yerel CLI kilidi eşzamanlı CLI kitap işlerini engeller. Aynı anda GUI çevirisi veya başka GPU işi çalıştırmayın. Araç servisleri yeniden başlatmaz.
+
+Her çalışma `books/output/` altında yeni bir dizin oluşturur, üzerine yazmayı reddeder, hazırlanmış PDF'yi, işlem logunu ve gizli anahtar içermeyen etkili yapılandırmayı korur; mono ve yan yana dual PDF'leri üretir. İç yer imleri varsa İngilizce yer imli mono ve varsayılan olarak Türkçe başlıklı mono da oluşturulur. Dual çıktıda beklenen iç yer imleri yoksa İngilizce yer imli ek dual kopyası üretilir. `result.json`, orijinal sayfa eşlemesini, çıktı adlarını ve uyarıları kaydeder. Ön işleme gerekmeyen tam PDF bayt düzeyinde kopyalanır; seçilen sayfalar ve Active Calculus metadata düzenlemesi çeviri öncesinde metin ve 2× render pikselleriyle doğrulanır.
+
+Yapısal doğrulama PDF'nin açılmasını, sayfa sayılarını, yan yana sayfa boyutlarını ve çıkarılabilir metin tutarlılığını kontrol eder; uyarıları çeviri kalitesinden ayrı raporlar. Matematiksel ifadelerin veya çevirinin anlamsal doğruluğunu kanıtlamaz. Taranmış/görsel PDF'lerde çıkarılabilir metin olmadığını raporlar ancak OCR'ı otomatik etkinleştirmez. İmaj, model ve varlıklar hazır olduğunda çıkarım yalnızca sabit yerel API üzerinden yapılır. Upstream projelere yama uygulanmaz. Orijinal PDF, ham çıktılar ve mevcut çalışmalar korunur; yeniden kurulumda oluşturulmuş CLI/profil dosyaları sessizce değiştirilmez.
 
 ## Mimari
 
@@ -86,6 +149,7 @@ SVG custom node'u `13ba5e52b2fc2dff2ac1ff94b66ae64bc04c4f7f` Git commit'ine; 2,1
 ├── searxng/         # Yerel arama sunucusu
 ├── firecrawl/       # API, Playwright, PostgreSQL, Redis, RabbitMQ
 ├── comfyui/         # GPU, FLUX.2 Klein 4B FP8 + Unlimited-SVG
+├── translator/      # İsteğe bağlı PDF çeviri, kitaplar, profiller
 └── images.lock     # Kurulu Compose imaj referansları
 ```
 
@@ -98,6 +162,7 @@ Her modülün ayrı Compose projesi vardır. Servisler ortak `localenv` bridge a
 | Firecrawl | `http://firecrawl:3002` | `http://127.0.0.1:3002` |
 | ComfyUI | `http://comfyui:8188` | `http://127.0.0.1:8188` |
 | Hermes | CLI | Varsayılan olarak host portu yok |
+| Translator (isteğe bağlı) | `http://translator:7860` | `http://127.0.0.1:17860` |
 
 llama.cpp, SearXNG, Firecrawl ve ComfyUI arka planda başlar. Hermes Gateway otomatik olarak başlatılmaz. Hermes'i ihtiyaç oldukça CLI ile açın.
 
@@ -191,6 +256,7 @@ Referans sistemde bileşenler ayrı ayrı kurulup çalıştırıldı. Hermes üz
 - [Firecrawl](https://github.com/firecrawl/firecrawl)
 - [ComfyUI](https://github.com/Comfy-Org/ComfyUI) ve [ComfyUI Docker](https://github.com/thelastblt/comfyui-docker)
 - [Unlimited-SVG](https://github.com/baidu/Unlimited-SVG), [ComfyUI custom node](https://github.com/NidAll/ComfyUI-Unlimited-SVG) ve [model](https://huggingface.co/NidAll/Unlimited-SVG-ComfyUI)
+- [PDFMathTranslate Next](https://github.com/PDFMathTranslate-next/PDFMathTranslate-next), [BabelDOC](https://github.com/funstory-ai/BabelDOC), [Hy-MT3](https://huggingface.co/tencent/Hy-MT3-7B) ve [Xylolabs GGUF](https://huggingface.co/Xylolabs/Hy-MT3-7B-GGUF)
 - [faster-whisper](https://github.com/SYSTRAN/faster-whisper)
 - [Piper voices](https://huggingface.co/rhasspy/piper-voices)
 
