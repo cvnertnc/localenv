@@ -106,7 +106,40 @@ docker compose restart llama-cpp
 
 Open [http://127.0.0.1:17860](http://127.0.0.1:17860). Place books in `~/.localenv/translator/books/input/`; the output folder is `books/output/`. A read-only mount supplies the existing llama.cpp API key. Fresh configurations expose only the local OpenAI-compatible provider and bind the web interface to localhost. No upstream source-code patches are needed.
 
-The first setup needs network access for the image, model, and any document-processing assets not yet cached. After those assets are available, translation uses the local model without an external inference API. PDF layout and mathematical expressions may still contain errors; check the bilingual output against the original. The generated Compose and installer integration must still be tested on a fresh Docker/WSL environment.
+The first setup needs network access for the image, model, and any document-processing assets not yet cached. After those assets are available, translation uses the local model without an external inference API. PDF layout and mathematical expressions may still contain errors; check the bilingual output against the original. The installer successfully verified the existing reference-machine Translator installation and exact model checksum. A fresh generated Compose installation still needs an end-to-end Docker/WSL test.
+
+### Book translation CLI
+
+With Translator running, put the source PDF in `~/.localenv/translator/books/input/`. The installer creates a `translate-book` command in `~/.local/bin/` (or use `~/.localenv/translator/translate-book` directly if that directory is not on PATH). Existing commands, files and user-edited profiles are not overwritten.
+
+```bash
+translate-book --list-profiles
+translate-book active-calculus.pdf --profile active-calculus --pages 34-35 --plan
+translate-book active-calculus.pdf --profile active-calculus --pages 34-35 --output-name calculus-sample
+translate-book calculus.pdf --profile math-en-tr
+translate-book technical-book.pdf --profile technical-en-tr
+```
+
+| Profile | Intended use |
+|---|---|
+| `general-en-tr` (default) | General English books |
+| `academic-en-tr` | Academic and scientific texts |
+| `technical-en-tr` | Technical texts and programming documentation |
+| `math-en-tr` | Mathematical texts, with the tested split threshold, minimum text length and formula font pattern |
+| `active-calculus` | The same mathematical settings plus the explicit metadata-only font rename for this specific PDF |
+
+The profiles are TOML files under `books/.localenv/profiles/`; previously created native PDF2zh profiles under `books/input/.profiles/` are not changed. Only the Active Calculus profile enables its font-name preparation recipe. General, academic and technical profiles are starting presets, not yet validated for all book types.
+
+- `--pages 34-35,53` selects **physical PDF page numbers**, one-based and in strictly increasing order. Subset preparation preserves the selected page content, and remaps internal bookmarks; original page labels and links to excluded pages are not restored.
+- `--plan` inspects the selection and creates no files or model requests.
+- `--prepare-only` copies/prepares and validates the PDF without translation. It creates an output directory, so use a different output name for the later translation.
+- `--part-size 50` is the default maximum pages per internal PDF2zh part; the tested engine requires at least 50.
+- `--bookmarks translate` (default) restores internal English bookmarks and additionally translates their titles using the local Hy-MT3 model. `keep` restores English titles only; `none` skips bookmark postprocessing. Invalid or failed title translations fall back to the original, and the result reports these warnings. Page destinations/hierarchy are preserved; exact zoom, external bookmarks and other advanced bookmark actions are not copied.
+- A CLI job acquires a local lock to prevent overlapping CLI book jobs. Do not run simultaneous GUI translations or other GPU jobs. The tool never restarts services.
+
+The tool creates a new directory under `books/output/` for each run, refuses overwrites, retains the prepared PDF, translation log and effective non-secret configuration, and creates the original mono and side-by-side dual PDFs. If internal bookmarks exist, it also creates an English-bookmarked mono and, by default, a Turkish-title mono; it creates an English-bookmarked dual copy only if the underlying output did not already have the expected internal bookmarks. `result.json` records the original page mapping, output names and warnings. A full file without a preparation recipe is copied byte for byte; subsets and the Active Calculus metadata recipe are verified by source text and pixels at 2× rendering scale before translation.
+
+Structural validation checks opening, page counts, side-by-side geometry and extracted text consistency; warnings are reported separately from translation quality. It cannot prove that translated mathematical expressions or wording are correct. For scanned/image-only PDFs, the tool reports the lack of extractable text but does not automatically enable OCR. Inference after image, model and asset setup uses only the fixed local API endpoint. No upstream projects are modified. The original PDF, raw outputs and existing runs are preserved; generated CLI/profile files are not silently replaced on reinstall.
 
 ## Architecture
 

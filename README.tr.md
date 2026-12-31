@@ -105,7 +105,40 @@ docker compose restart llama-cpp
 
 Web arayüzü: [http://127.0.0.1:17860](http://127.0.0.1:17860). Kitaplar `~/.localenv/translator/books/input/`, çıktılar `books/output/` dizininde bulunur. Mevcut llama.cpp API anahtarı salt okunur olarak bağlanır. Yeni yapılandırmalar yalnızca yerel OpenAI uyumlu sağlayıcıyı etkinleştirir ve web arayüzünü localhost'a bağlar. Upstream kaynak kodlarına yama gerekmez.
 
-İlk kurulum imaj, model ve önbellekte bulunmayan belge işleme varlıkları için internet gerektirir. Bu varlıklar hazır olduğunda çeviri harici çıkarım API'si olmadan yerel modelle yapılır. Matematiksel ifadelerde ve PDF düzeninde hata kalabilir; çift dilli çıktıyı orijinaliyle karşılaştırın. Kurucunun ürettiği Compose dosyasının yeni bir Docker/WSL ortamında uçtan uca testi henüz yapılmamıştır.
+İlk kurulum imaj, model ve önbellekte bulunmayan belge işleme varlıkları için internet gerektirir. Bu varlıklar hazır olduğunda çeviri harici çıkarım API'si olmadan yerel modelle yapılır. Matematiksel ifadelerde ve PDF düzeninde hata kalabilir; çift dilli çıktıyı orijinaliyle karşılaştırın. Mevcut referans bilgisayardaki Translator kurulumu ve modelin SHA256 değeri yeni kurucuyla başarıyla doğrulanmıştır. Kurucunun ürettiği Compose dosyasının yeni bir Docker/WSL ortamında uçtan uca testi henüz yapılmamıştır.
+
+### Kitap çeviri CLI aracı
+
+Translator çalışırken kaynak PDF'yi `~/.localenv/translator/books/input/` dizinine koyun. Kurucu `~/.local/bin/` altında `translate-book` komutunu oluşturur (bu dizin PATH'te değilse doğrudan `~/.localenv/translator/translate-book` kullanın). Mevcut komutların, dosyaların ve kullanıcı tarafından düzenlenen profillerin üzerine yazılmaz.
+
+```bash
+translate-book --list-profiles
+translate-book active-calculus.pdf --profile active-calculus --pages 34-35 --plan
+translate-book active-calculus.pdf --profile active-calculus --pages 34-35 --output-name calculus-sample
+translate-book calculus.pdf --profile math-en-tr
+translate-book technical-book.pdf --profile technical-en-tr
+```
+
+| Profil | Kullanım amacı |
+|---|---|
+| `general-en-tr` (varsayılan) | Genel İngilizce kitaplar |
+| `academic-en-tr` | Akademik ve bilimsel metinler |
+| `technical-en-tr` | Teknik metinler ve programlama belgeleri |
+| `math-en-tr` | Test edilen satır ayırma eşiği, minimum metin uzunluğu ve formül font kalıbıyla matematik metinleri |
+| `active-calculus` | Aynı matematik ayarları ve yalnızca bu PDF'ye özgü font metadata yeniden adlandırması |
+
+Profiller `books/.localenv/profiles/` altında TOML dosyalarıdır. Önceden `books/input/.profiles/` altında oluşturulmuş native PDF2zh profilleri değiştirilmez. Active Calculus font düzenlemesi yalnızca `active-calculus` profiliyle etkinleşir. Genel, akademik ve teknik profiller başlangıç ayarlarıdır; henüz tüm kitap türlerinde doğrulanmamıştır.
+
+- `--pages 34-35,53`, 1'den başlayan **fiziksel PDF sayfalarını** artan sırayla seçer. Alt kümede seçili sayfa içeriği korunur ve iç yer imleri yeniden eşlenir; orijinal sayfa etiketleri ve dışarıda bırakılan sayfalara bağlantılar geri yüklenmez.
+- `--plan` seçimi inceler, hiçbir dosya oluşturmaz ve model isteği göndermez.
+- `--prepare-only` çeviri yapmadan PDF'yi hazırlar ve doğrular. Çıktı dizini oluşturduğu için sonraki çeviride farklı bir çıktı adı kullanın.
+- `--part-size 50` varsayılan PDF2zh parça sayfa sınırıdır; test edilen sürüm en az 50 gerektirir.
+- `--bookmarks translate` (varsayılan) iç yer imlerini İngilizce olarak geri yükler ve ayrıca yerel Hy-MT3 modeliyle Türkçe başlıklarını üretir. `keep` yalnızca orijinal başlıkları geri yükler; `none` son işlemeyi atlar. Başarısız veya geçersiz başlık çevirileri İngilizceye geri döner, sonuçta uyarı raporlanır. Sayfa hedefleri ve hiyerarşi korunur; zoom, harici yer imleri ve gelişmiş yer imi eylemleri kopyalanmaz.
+- Yerel CLI kilidi eşzamanlı CLI kitap işlerini engeller. Aynı anda GUI çevirisi veya başka GPU işi çalıştırmayın. Araç servisleri yeniden başlatmaz.
+
+Her çalışma `books/output/` altında yeni bir dizin oluşturur, üzerine yazmayı reddeder, hazırlanmış PDF'yi, işlem logunu ve gizli anahtar içermeyen etkili yapılandırmayı korur; mono ve yan yana dual PDF'leri üretir. İç yer imleri varsa İngilizce yer imli mono ve varsayılan olarak Türkçe başlıklı mono da oluşturulur. Dual çıktıda beklenen iç yer imleri yoksa İngilizce yer imli ek dual kopyası üretilir. `result.json`, orijinal sayfa eşlemesini, çıktı adlarını ve uyarıları kaydeder. Ön işleme gerekmeyen tam PDF bayt düzeyinde kopyalanır; seçilen sayfalar ve Active Calculus metadata düzenlemesi çeviri öncesinde metin ve 2× render pikselleriyle doğrulanır.
+
+Yapısal doğrulama PDF'nin açılmasını, sayfa sayılarını, yan yana sayfa boyutlarını ve çıkarılabilir metin tutarlılığını kontrol eder; uyarıları çeviri kalitesinden ayrı raporlar. Matematiksel ifadelerin veya çevirinin anlamsal doğruluğunu kanıtlamaz. Taranmış/görsel PDF'lerde çıkarılabilir metin olmadığını raporlar ancak OCR'ı otomatik etkinleştirmez. İmaj, model ve varlıklar hazır olduğunda çıkarım yalnızca sabit yerel API üzerinden yapılır. Upstream projelere yama uygulanmaz. Orijinal PDF, ham çıktılar ve mevcut çalışmalar korunur; yeniden kurulumda oluşturulmuş CLI/profil dosyaları sessizce değiştirilmez.
 
 ## Mimari
 
